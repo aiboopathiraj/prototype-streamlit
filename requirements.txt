@@ -27,4 +27,4 @@ langchain-core==0.2.5
 anthropic==0.28.0
 
 # Optional real Kafka support (project runs fine without it, in simulate mode)
-kafka-python==0.2.2
+kafka-python==2.0.2
