@@ -1,14 +1,15 @@
 # Core
-# Streamlit 1.67 is the newest release whose frontend works on Safari < 18.4
-# without a polyfill; plain `streamlit run app.py` serves Streamlit's HTML
-# directly (which is all Streamlit Community Cloud runs).
-# On Streamlit Community Cloud the entrypoint is `app.py` and only Streamlit
-# UI is served: FastAPI routes, Swagger (/docs) and stx.App's polyfill are not.
-streamlit>=1.60,<1.68
-streamlit-stx>=1.0.0
-# Self-hosted FastAPI + Swagger (EC2/Docker/local) only:
-#   pip install -r requirements-api.txt
-# (adds fastapi via the streamlit-stx[app] extra; see api.py)
+# Streamlit 1.69+ lets `streamlit run` auto-detect the top-level FastAPI app
+# in api.py and serve it with uvicorn in-process. On Streamlit Community Cloud
+# set the app's "Main file" to `api.py`: requirements.txt then serves
+# FastAPI (/api/*, /docs), /healthz and the mounted Streamlit page (plus
+# stx.App's Safari < 18.4 polyfill) on the single public port.
+# Plain `streamlit run app.py` is UI-only (no FastAPI/Swagger). UI-only
+# Community Cloud fallback: set Main file to `app.py`; for Safari < 18.4
+# without stx.App's polyfill pin `streamlit>=1.60,<1.68` instead.
+# Self-hosted/EC2/Docker/local also uses api.py (see requirements-api.txt).
+streamlit>=1.69,<1.70
+streamlit-stx[app]>=1.0.0
 sentence-transformers==2.7.0
 faiss-cpu
 rank-bm25==0.2.2

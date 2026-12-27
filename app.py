@@ -1,14 +1,17 @@
 """Gallery of every bundled streamlit-stx component (all 44 kinds).
 
-Run as a plain Streamlit script (this is the only mode Streamlit Community
-Cloud can serve)::
+Run as a plain Streamlit script (UI only, no FastAPI/Swagger)::
 
     streamlit run app.py
 
-To serve the same page inside FastAPI (routes at ``/api/*``, Swagger UI at
-``/docs`` and ``/healthz``), run ``python app.py``, ``python api.py`` or
-``uvicorn api:api`` with ``requirements-api.txt`` installed. Those launch
-:mod:`api`, which mounts this file through ``stx.App``.
+To serve the same page with FastAPI (``/api/*``, Swagger UI at ``/docs``,
+``/healthz``), use ``api.py``::
+
+    streamlit run api.py   # Streamlit 1.69+ ASGI discovery; Community Cloud Main file = api.py
+    python app.py          # or: python api.py / uvicorn api:api (self-hosted)
+
+Those launch :mod:`api`, which mounts this file through ``stx.App`` and injects
+the Safari < 18.4 browser-compat polyfill.
 
 ``app.py`` is both the page script and a launcher, so all ``st.*`` / ``stx.*``
 calls live in :func:`main` and run only when a Streamlit script-run context

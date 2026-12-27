@@ -65,28 +65,36 @@ standing up infrastructure first.
 
 ## Deployment
 
-There are two deployment modes, and FastAPI/Swagger only works in the
-self-hosted one:
+Streamlit Community Cloud runs only `streamlit run <main file>` with this
+repo's `requirements.txt`. The **maximum** setup points that main file at
+`api.py` on Streamlit 1.69+, so `streamlit run` auto-detects the top-level
+FastAPI app and serves everything on the single public port.
 
-| Host | Entrypoint | Install | What is served |
+| Host | Main file / command | Install | What is served |
 |---|---|---|---|
-| **Streamlit Community Cloud** | `app.py` (`streamlit run app.py`) | `requirements.txt` | Streamlit UI only. `api.py` is ignored by Community Cloud, so `/api/*`, Swagger UI (`/docs`) and `/healthz` do **not** exist there. Safari < 18.4 support comes from the `streamlit>=1.60,<1.68` pin (1.67.0). |
-| **EC2 / Docker / local** (FastAPI + Swagger) | `api.py` (`python api.py` or `uvicorn api:api --host 0.0.0.0 --port 8501`) | `requirements-api.txt` | Streamlit UI at `/`, FastAPI at `/api/health` and `/api/items`, Swagger UI at `/docs`, health at `/healthz`. `stx.App` injects the browser-compat polyfill, so Safari < 18.4 also works on Streamlit 1.68/1.69. |
+| **Streamlit Community Cloud (maximum)** | Main file = `api.py` (`streamlit run api.py`) | `requirements.txt` | Everything: Streamlit UI at `/`, FastAPI at `/api/health` and `/api/items`, Swagger UI at `/docs`, `/healthz`, and `stx.App`'s Safari < 18.4 polyfill. Relies on Streamlit 1.69's `streamlit run` ASGI auto-discovery. |
+| **Streamlit Community Cloud (UI-only fallback)** | Main file = `app.py` (`streamlit run app.py`) | `requirements.txt` with `streamlit<1.68` if Safari < 18.4 | Streamlit UI only; no FastAPI routes, `/docs` or `stx.App` polyfill. |
+| **EC2 / Docker / local** | `python app.py` / `python api.py` / `uvicorn api:api --host 0.0.0.0 --port 8501` | `requirements-api.txt` (or `requirements.txt`) | Same full stack as the Community Cloud maximum: Streamlit at `/`, FastAPI at `/api/*`, Swagger at `/docs`, `/healthz`, Safari polyfill. |
 
 ```bash
-# Streamlit Community Cloud / plain Streamlit
+# Streamlit Community Cloud: set Main file to api.py in the app settings;
+# requirements.txt installs Streamlit 1.69 + FastAPI (streamlit-stx[app]).
+# Locally the exact same command works:
 pip install -r requirements.txt
+streamlit run api.py
+# Plain Streamlit UI only (no FastAPI/Swagger):
 streamlit run app.py
 
-# EC2 / Docker / local: FastAPI + Streamlit + Swagger UI
+# EC2 / Docker / local: full FastAPI + Streamlit stack under uvicorn
 pip install -r requirements-api.txt
-PORT=8501 python api.py
+PORT=8501 python api.py        # or: python app.py
 # or: uvicorn api:api --host 0.0.0.0 --port 8501
 ```
 
-Streamlit Community Cloud cannot mount a FastAPI/ASGI app: it only executes the
-Streamlit script named in the app settings. If you need FastAPI endpoints or
-Swagger UI, deploy `api.py` to EC2 (or any host/container that runs uvicorn).
+If Community Cloud (or a future Streamlit release) does not run an ASGI
+entrypoint as Main file, the fallback is UI-only `app.py` on Community Cloud
+plus a FastAPI service hosted elsewhere (EC2/Docker/Cloud Run/etc.); there is
+no way to run a separate uvicorn process inside Community Cloud.
 
 ## A note on this demo environment
 
