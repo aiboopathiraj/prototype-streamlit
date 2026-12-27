@@ -70,10 +70,16 @@ else:
     api.mount("/", streamlit_app)
 
 
-if __name__ == "__main__":
+def run() -> None:
+    """Serve the composed app (FastAPI if installed, otherwise Streamlit only)."""
+    port = int(os.environ.get("PORT", "8501"))
     if api is None:
-        streamlit_app.run()
-    else:
-        import uvicorn
+        streamlit_app.run(config={"server.port": port, "server.address": "127.0.0.1"})
+        return
+    import uvicorn
 
-        uvicorn.run(api, host="127.0.0.1", port=int(os.environ.get("PORT", "8501")))
+    uvicorn.run(api, host="127.0.0.1", port=port)
+
+
+if __name__ == "__main__":
+    run()
