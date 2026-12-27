@@ -101,12 +101,12 @@ Copy [`.env.example`](.env.example) to `.env`:
 
 ```bash
 curl -s http://127.0.0.1:8501/api/health
-# Authenticate and call /api/rca (use X-Auth-Token on Streamlit Community Cloud /~/+/ to avoid edge proxy Authorization interception):
+# Authenticate and call /api/rca locally (Authorization: Bearer, X-Auth-Token, or ?access_token=):
 TOKEN=$(curl -s -X POST http://127.0.0.1:8501/api/auth/login \
   -H "Content-Type: application/json" \
   -d '{"username":"admin","password":"YOUR_PASSWORD"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['access_token'])")
 curl -s -X POST http://127.0.0.1:8501/api/rca \
-  -H "X-Auth-Token: $TOKEN" \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"question": "Why are payment failures increasing after the latest deployment?"}'
 ```
@@ -128,6 +128,13 @@ GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
    - Swagger UI: `https://<your-app>.streamlit.app/~/+/docs`
    - FastAPI Health: `https://<your-app>.streamlit.app/~/+/api/health`
    - OpenAPI JSON: `https://<your-app>.streamlit.app/~/+/openapi.json`
+
+5. **Auth on Community Cloud — why `Authorization` headers don't work there.** Community Cloud's edge proxy strips `Authorization` and every custom `X-*` request header (including `X-Auth-Token`, `X-LLM-*`, `X-Gemini-Api-Key`) before a request reaches this app, and it rewrites `401`, `403`, `422`, `429` and most `5xx` responses to a plain `500 Internal server error.`. The app handles this automatically:
+   - **Swagger UI:** click **Authorize**, use the OAuth2 password flow with your username/password, then *Try it out*. The docs page detects Cloud and moves the token from the stripped `Authorization` header into `?access_token=<jwt>` on each request.
+   - **curl / other clients on Cloud:** append `?access_token=$TOKEN` instead of sending a header:
+     `curl -s -H "Content-Type: application/json" -d '{"query":"payment failures"}' "https://<your-app>.streamlit.app/~/+/api/retrieve?access_token=$TOKEN"`
+   - **Status codes on Cloud:** missing/invalid tokens, RBAC denials and validation errors come back as HTTP `400` with the same JSON `detail` (instead of `401`/`403`/`422`, which Cloud would replace with a blank `500`). Locally and self-hosted nothing changes: `Authorization: Bearer`, `X-Auth-Token`, `?access_token=` and standard `401`/`403`/`422` all work.
+   - **BYOK:** custom `X-LLM-*` headers are also stripped on Cloud, so use the Streamlit UI's per-session BYOK key field there. `POST /api/byok/verify` takes `api_key` in the JSON body and works on Cloud too.
 
 ## Running Tests
 

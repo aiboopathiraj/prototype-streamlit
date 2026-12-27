@@ -15,16 +15,20 @@ from typing import Annotated, Any, Optional
 from urllib.parse import parse_qs
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_redoc_html
 from fastapi.responses import HTMLResponse
 from fastapi.security import (
     APIKeyHeader,
+    APIKeyQuery,
     HTTPAuthorizationCredentials,
     HTTPBearer,
     OAuth2PasswordBearer,
 )
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import rag_service
 from auth import (
@@ -78,6 +82,20 @@ _DOCS_TEMPLATE = """<!DOCTYPE html>
       prefix + "/api/auth/token";
   }}
 
+  // On Streamlit Community Cloud the edge proxy strips Authorization and every custom
+  // X-* request header before the request reaches FastAPI, so a header token can never
+  // authenticate there. Move it into the query string instead (the backend accepts
+  // ?access_token=<jwt>; Swagger UI's APIKeyQuery "CloudAccessToken" scheme does too).
+  function withAccessToken(url, token) {{
+    try {{
+      var u = new URL(url, window.location.href);
+      u.searchParams.set("access_token", token);
+      return u.toString();
+    }} catch (err) {{
+      return url + (url.indexOf("?") === -1 ? "?" : "&") + "access_token=" + encodeURIComponent(token);
+    }}
+  }}
+
   window.ui = SwaggerUIBundle({{
     spec: spec,
     dom_id: "#swagger-ui",
@@ -95,28 +113,37 @@ _DOCS_TEMPLATE = """<!DOCTYPE html>
     ],
     requestInterceptor: function (req) {{
       req.credentials = "same-origin";
-      if (!req.headers) {{
-        return req;
+      var headers = req.headers || {{}};
+      req.headers = headers;
+      var authKey = Object.prototype.hasOwnProperty.call(headers, "Authorization")
+        ? "Authorization"
+        : (Object.prototype.hasOwnProperty.call(headers, "authorization") ? "authorization" : null);
+      var auth = authKey ? headers[authKey] : "";
+      var token = "";
+      if (typeof auth === "string" && /^Bearer\\s+/i.test(auth)) {{
+        // Also repairs a pasted "Bearer Bearer <token>" from HTTPBearer Authorize.
+        token = auth.replace(/^(?:Bearer\\s+)+/i, "").trim();
       }}
-      var auth = req.headers.Authorization || req.headers.authorization;
-      if (typeof auth === "string") {{
-        if (/^Bearer\\s+Bearer\\s+/i.test(auth)) {{
-          auth = auth.replace(/^Bearer\\s+Bearer\\s+/i, "Bearer ");
+      var apiKey = headers["X-Auth-Token"] || headers["x-auth-token"] || "";
+      if (!token && typeof apiKey === "string") {{
+        token = apiKey.trim();
+      }}
+      if (token) {{
+        if (isCloudProxy) {{
+          req.url = withAccessToken(req.url, token);
+          delete headers.Authorization;
+          delete headers.authorization;
+          delete headers["X-Auth-Token"];
+          delete headers["x-auth-token"];
+        }} else if (authKey) {{
+          headers.Authorization = "Bearer " + token;
+          delete headers.authorization;
         }}
-        var rawToken = auth.replace(/^Bearer\\s+/i, "").trim();
-        if (isCloudProxy && rawToken && /^Bearer\\s+/i.test(auth)) {{
-          // Streamlit Community Cloud's edge proxy rejects custom JWTs in Authorization: Bearer with HTTP 500
-          req.headers["X-Auth-Token"] = rawToken;
-          delete req.headers.Authorization;
-          delete req.headers.authorization;
-        }} else if (isCloudProxy && /^Basic\\s+/i.test(auth)) {{
-          // Swagger OAuth2 sends empty Basic header on /api/auth/token which Cloud proxy rejects
-          delete req.headers.Authorization;
-          delete req.headers.authorization;
-        }} else {{
-          req.headers.Authorization = auth;
-          delete req.headers.authorization;
-        }}
+      }} else if (isCloudProxy && authKey && /^Basic\\s+/i.test(auth)) {{
+        // Swagger's OAuth2 password flow (basic passwordType) sends an empty
+        // "Authorization: Basic Og==" on the token request; drop it on Cloud.
+        delete headers.Authorization;
+        delete headers.authorization;
       }}
       return req;
     }}
@@ -128,8 +155,42 @@ _DOCS_TEMPLATE = """<!DOCTYPE html>
 """
 
 _X_AUTH_TOKEN_SCHEME = APIKeyHeader(name="X-Auth-Token", auto_error=False)
+_ACCESS_TOKEN_QUERY = APIKeyQuery(
+    name="access_token",
+    scheme_name="CloudAccessToken",
+    description=(
+        "JWT in the query string. Swagger UI uses it automatically on Streamlit Community Cloud, "
+        "whose edge proxy strips Authorization and custom X-* request headers."
+    ),
+    auto_error=False,
+)
 _BEARER_SCHEME = HTTPBearer(auto_error=False)
 _OAUTH2_SCHEME = OAuth2PasswordBearer(tokenUrl="api/auth/token", auto_error=False)
+
+# Streamlit Community Cloud's edge proxy replaces these backend statuses with a generic
+# "500 Internal server error." (text/plain). See _remap_cloud_status() below.
+_CLOUD_MASKED_STATUSES = frozenset({401, 403, 422, 429})
+
+
+def _is_cloud_proxied(request: Request) -> bool:
+    """True when the request reached FastAPI through Streamlit Community Cloud's proxy."""
+    host = (request.headers.get("host") or "").strip().lower().split(":", 1)[0]
+    return host.endswith(".streamlit.app")
+
+
+def _remap_cloud_status(request: Request, response: Any) -> Any:
+    """Return 400 instead of 401/403/422/429 for Community Cloud requests.
+
+    The Cloud edge proxy allows only a safelist of status codes through (200/201/204,
+    3xx, 400, 404, 405, 409, 502). Anything else - including every auth failure - is
+    rewritten to 500 text/plain "Internal server error.", hiding the JSON detail from
+    Swagger UI and API clients. 400 keeps the original JSON body intact.
+    """
+    if _is_cloud_proxied(request) and response.status_code in _CLOUD_MASKED_STATUSES:
+        response.status_code = 400
+        if "www-authenticate" in response.headers:
+            del response.headers["www-authenticate"]
+    return response
 
 
 class RegisterRequest(BaseModel):
@@ -197,6 +258,7 @@ def _get_current_user(
     x_auth_token: Annotated[Optional[str], Depends(_X_AUTH_TOKEN_SCHEME)],
     bearer_creds: Annotated[Optional[HTTPAuthorizationCredentials], Depends(_BEARER_SCHEME)],
     oauth2_token: Annotated[Optional[str], Depends(_OAUTH2_SCHEME)],
+    access_token: Annotated[Optional[str], Depends(_ACCESS_TOKEN_QUERY)],
 ) -> AuthenticatedUser:
     settings = get_settings()
     if not settings.auth_enabled:
@@ -209,11 +271,19 @@ def _get_current_user(
             created_at="",
         )
 
-    raw_token = x_auth_token or oauth2_token or (bearer_creds.credentials if bearer_creds else None)
+    raw_token = (
+        x_auth_token
+        or oauth2_token
+        or (bearer_creds.credentials if bearer_creds else None)
+        or access_token
+    )
     if not raw_token or not raw_token.strip():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required. Provide X-Auth-Token, Bearer token, or click Authorize.",
+            detail=(
+                "Authentication required. Click Authorize, or send access_token (query), "
+                "X-Auth-Token, or Authorization: Bearer."
+            ),
             headers={"WWW-Authenticate": "Bearer"},
         )
 
@@ -578,6 +648,14 @@ def configure_api_docs(api: FastAPI, title: Optional[str] = None) -> FastAPI:
     )
     safe_title = html.escape(resolved_title, quote=True)
 
+    @api.exception_handler(StarletteHTTPException)
+    async def _cloud_http_exception(request: Request, exc: StarletteHTTPException) -> Any:
+        return _remap_cloud_status(request, await http_exception_handler(request, exc))
+
+    @api.exception_handler(RequestValidationError)
+    async def _cloud_validation_exception(request: Request, exc: RequestValidationError) -> Any:
+        return _remap_cloud_status(request, await request_validation_exception_handler(request, exc))
+
     @api.get("/docs", include_in_schema=False)
     async def swagger_ui() -> HTMLResponse:
         spec_json = json.dumps(api.openapi()).replace("</", "<\\/")
@@ -589,29 +667,6 @@ def configure_api_docs(api: FastAPI, title: Optional[str] = None) -> FastAPI:
             openapi_url="openapi.json",
             title=f"{resolved_title} - ReDoc",
         )
-
-    # --- TEMPORARY Cloud proxy diagnostics (removed by the follow-up fix commit) ---
-    from fastapi.responses import JSONResponse
-
-    @api.get("/api/_diag/echo", include_in_schema=False)
-    async def diag_echo(request: Request) -> dict[str, Any]:
-        return {
-            "path": request.url.path,
-            "query": dict(request.query_params),
-            "headers": {k: v for k, v in request.headers.items() if k.lower() != "cookie"},
-            "cookies": dict(request.cookies),
-        }
-
-    @api.get("/api/_diag/status/{code}", include_in_schema=False)
-    async def diag_status(code: int, www: int = 0) -> JSONResponse:
-        headers = {"WWW-Authenticate": "Bearer"} if www else {}
-        return JSONResponse({"status": code, "www": bool(www)}, status_code=code, headers=headers)
-
-    @api.get("/api/_diag/cookie", include_in_schema=False)
-    async def diag_cookie() -> JSONResponse:
-        resp = JSONResponse({"ok": True})
-        resp.set_cookie("stx_diag", "hello-cookie", path="/")
-        return resp
 
     return api
 

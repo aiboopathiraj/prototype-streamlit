@@ -317,10 +317,120 @@ def test_swagger_oauth2_token_and_double_bearer_prefix(monkeypatch, tmp_path):
     # 3. Accidental "Bearer Bearer <token>" pasted into Swagger HTTPBearer also works
     assert client.get("/api/auth/me", headers={"Authorization": f"Bearer Bearer {token}"}).status_code == 200
 
-    # 4. Proxy-safe X-Auth-Token works (bypasses Streamlit Community Cloud Authorization proxy interception)
+    # 4. X-Auth-Token works on direct / self-hosted deployments
     me_resp = client.get("/api/auth/me", headers={"X-Auth-Token": token})
     assert me_resp.status_code == 200
     assert me_resp.json()["user"]["username"] == "swagger_user"
+
+
+def test_cloud_proxy_query_token_and_status_remap(monkeypatch, tmp_path):
+    """Streamlit Community Cloud strips Authorization + custom X-* request headers and rewrites
+    401/403/422/429 responses to a generic 500. Auth must still work via ?access_token=<jwt>,
+    and those errors must come back as HTTP 400 with the original JSON detail.
+    """
+    client, auth_mgr, _ = _setup_auth_env(monkeypatch, tmp_path)
+    auth_mgr.create_user("cloud_analyst", "CloudPass123!", role="analyst", actor="admin")
+
+    cloud = {"host": "agentic-demo.streamlit.app"}
+    local = {"host": "127.0.0.1:8501"}
+
+    # --- Local / self-hosted behaviour is unchanged --------------------------
+    local_me = client.get("/api/auth/me", headers=local)
+    assert local_me.status_code == 401
+    assert local_me.headers["www-authenticate"] == "Bearer"
+    assert client.get("/api/auth/me?access_token=bad", headers=local).status_code == 401
+    assert client.post(
+        "/api/auth/login", headers=local, json={"username": "admin", "password": "wrong"}
+    ).status_code == 401
+    local_admin_tok = client.post(
+        "/api/auth/login", headers=local, json={"username": "admin", "password": "AdminPass123!"}
+    ).json()["access_token"]
+    assert client.post(
+        "/api/retrieve",
+        headers={**local, "Authorization": f"Bearer {local_admin_tok}"},
+        json={},
+    ).status_code == 422
+    analyst_local_tok = client.post(
+        "/api/auth/token",
+        headers=local,
+        data={"grant_type": "password", "username": "cloud_analyst", "password": "CloudPass123!"},
+    ).json()["access_token"]
+    assert client.get(
+        "/api/auth/users", headers={**local, "Authorization": f"Bearer {analyst_local_tok}"}
+    ).status_code == 403
+
+    # --- Through the Community Cloud host header ------------------------------
+    cloud_me = client.get("/api/auth/me", headers=cloud)
+    assert cloud_me.status_code == 400  # not 401 -> Cloud would rewrite 401 to 500
+    assert "www-authenticate" not in cloud_me.headers
+    assert "Authentication required" in cloud_me.json()["detail"]
+
+    bad_tok = client.get("/api/auth/me?access_token=not-a-jwt", headers=cloud)
+    assert bad_tok.status_code == 400
+    assert "token" in bad_tok.json()["detail"].lower()
+
+    # Query-string token authenticates exactly like Authorization: Bearer
+    token = client.post(
+        "/api/auth/login",
+        headers=cloud,
+        json={"username": "admin", "password": "AdminPass123!"},
+    ).json()["access_token"]
+    ok_me = client.get("/api/auth/me", headers=cloud, params={"access_token": token})
+    assert ok_me.status_code == 200
+    assert ok_me.json()["user"]["username"] == "admin"
+    ok_status = client.get("/api/status", headers=cloud, params={"access_token": token})
+    assert ok_status.status_code == 200
+    assert ok_status.json()["status"] == "ok"
+    ok_items = client.get("/api/items", headers=cloud, params={"access_token": token, "limit": 2})
+    assert ok_items.status_code == 200
+    assert len(ok_items.json()["items"]) == 2
+
+    # OAuth2 password form + Swagger's empty Basic header (stripped on Cloud in reality)
+    tok_resp = client.post(
+        "/api/auth/token",
+        headers={**cloud, "Authorization": "Basic Og=="},
+        data={"grant_type": "password", "username": "cloud_analyst", "password": "CloudPass123!"},
+    )
+    assert tok_resp.status_code == 200
+    analyst_tok = tok_resp.json()["access_token"]
+
+    # Bad credentials become 400 with the JSON detail (instead of Cloud's 500)
+    bad_login = client.post(
+        "/api/auth/login", headers=cloud, json={"username": "admin", "password": "wrong"}
+    )
+    assert bad_login.status_code == 400
+    assert bad_login.json()["detail"] == "Invalid username or password."
+    bad_token_form = client.post(
+        "/api/auth/token",
+        headers=cloud,
+        data={"grant_type": "password", "username": "admin", "password": "wrong"},
+    )
+    assert bad_token_form.status_code == 400
+    assert bad_token_form.json()["detail"] == "Invalid username or password."
+
+    # RBAC 403 -> 400 on Cloud, still with the Forbidden detail
+    forbidden = client.get("/api/auth/users", headers=cloud, params={"access_token": analyst_tok})
+    assert forbidden.status_code == 400
+    assert forbidden.json()["detail"].startswith("Forbidden:")
+    assert client.get(
+        "/api/status", headers=cloud, params={"access_token": analyst_tok}
+    ).status_code == 200
+
+    # Validation errors 422 -> 400 on Cloud
+    bad_body = client.post("/api/retrieve", headers=cloud, params={"access_token": token}, json={})
+    assert bad_body.status_code == 400
+    assert isinstance(bad_body.json()["detail"], list)
+
+    # Non-masked statuses pass through untouched
+    assert client.get("/api/does-not-exist", headers=cloud).status_code == 404
+    assert client.get("/api/auth/me", headers={**cloud, "X-Forced": "1"}, params={"access_token": token}).status_code == 200
+    dup = client.post(
+        "/api/auth/register",
+        headers=cloud,
+        json={"username": "cloud_analyst", "password": "CloudPass123!"},
+    )
+    assert dup.status_code == 400
+    assert "already" in dup.json()["detail"].lower()
 
 
 def test_signing_secret_persists_across_auth_manager_restarts(monkeypatch, tmp_path):

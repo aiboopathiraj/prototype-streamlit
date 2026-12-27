@@ -131,10 +131,11 @@ def render_page() -> None:
     with c2:
         stx.card(
             "2. Authenticated FastAPI + Multi-Provider BYOK",
-            subtitle="JWT Auth (X-Auth-Token on Cloud / Bearer locally) + RBAC + X-LLM-*",
+            subtitle="JWT Auth (query token on Cloud / Bearer locally) + RBAC + BYOK",
             body=(
-                "Pass your token via `X-Auth-Token` (recommended on Streamlit Community Cloud `/~/+/` "
-                "where the Cloud edge proxy intercepts `Authorization: Bearer`) or `Authorization: Bearer <token>` locally."
+                "Community Cloud's edge proxy strips `Authorization` and custom `X-*` headers, so on `/~/+/` "
+                "Swagger UI and API clients pass the JWT as `?access_token=<jwt>` (Swagger does this automatically "
+                "after Authorize). Locally use `Authorization: Bearer <token>` or `X-Auth-Token`."
             ),
             items=[
                 "POST /api/auth/login — obtain session JWT token",
@@ -149,11 +150,10 @@ def render_page() -> None:
         )
         token = st.session_state.get("auth_token") or "<obtain-via-POST-/api/auth/login>"
         st.code(
-            f'# On Streamlit Community Cloud use X-Auth-Token (avoids proxy Authorization 500):\n'
-            f'curl -s -X POST http://127.0.0.1:8501/api/rca \\\n'
-            f'  -H "X-Auth-Token: {token}" \\\n'
-            f'  -H "X-LLM-Provider: groq" \\\n'
-            f'  -H "X-LLM-Api-Key: YOUR_GROQ_OR_OPENROUTER_KEY" \\\n'
+            f'# Local: -H "Authorization: Bearer <token>" (or X-Auth-Token).\n'
+            f'# On Streamlit Community Cloud append ?access_token=<token> instead of headers.\n'
+            f'# BYOK on Cloud: enter your key in the sidebar field (X-LLM-* headers are stripped there).\n'
+            f'curl -s -X POST "http://127.0.0.1:8501/api/rca?access_token={token}" \\\n'
             f'  -H "Content-Type: application/json" \\\n'
             f'  -d \'{{"question": "Why are payment failures increasing?"}}\'',
             language="bash",

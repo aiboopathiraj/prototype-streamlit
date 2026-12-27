@@ -63,6 +63,13 @@ def test_health_status_items_and_docs_endpoints(monkeypatch, tmp_path):
     assert "OAuth2PasswordBearer" in spec_json["components"]["securitySchemes"]
     assert "HTTPBearer" in spec_json["components"]["securitySchemes"]
     assert "APIKeyHeader" in spec_json["components"]["securitySchemes"]
+    cloud_scheme = spec_json["components"]["securitySchemes"]["CloudAccessToken"]
+    assert cloud_scheme["in"] == "query" and cloud_scheme["name"] == "access_token"
+    assert {"CloudAccessToken": []} in spec_json["paths"]["/api/auth/me"]["get"]["security"]
+    # Cloud requests carry the token in the query string (headers are stripped by the proxy)
+    assert "withAccessToken" in docs.text
+    assert 'searchParams.set("access_token", token)' in docs.text
+    assert "req.url = withAccessToken(req.url, token)" in docs.text
 
 
 def test_ingest_retrieve_and_rca_endpoints(monkeypatch, tmp_path):
