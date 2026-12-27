@@ -1,0 +1,15 @@
+# Self-hosted / EC2 / Docker / local dependencies for api.py.
+#
+# Streamlit Community Cloud does NOT use this file: it runs
+# `streamlit run app.py` with requirements.txt only, and cannot serve the
+# FastAPI routes (/api/*), Swagger UI (/docs) or stx.App middleware.
+#
+# Run the combined FastAPI + Streamlit server with:
+#   pip install -r requirements-api.txt
+#   PORT=8501 python api.py
+# or:
+#   uvicorn api:api --host 0.0.0.0 --port 8501
+-r requirements.txt
+
+# Adds fastapi>=0.115 for the FastAPI app; uvicorn comes with Streamlit.
+streamlit-stx[app]>=1.0.0

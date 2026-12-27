@@ -63,6 +63,31 @@ standing up infrastructure first.
   *is* BM25; you'd index chunks into an ES index instead of rebuilding an
   in-memory `BM25Okapi` object.
 
+## Deployment
+
+There are two deployment modes, and FastAPI/Swagger only works in the
+self-hosted one:
+
+| Host | Entrypoint | Install | What is served |
+|---|---|---|---|
+| **Streamlit Community Cloud** | `app.py` (`streamlit run app.py`) | `requirements.txt` | Streamlit UI only. `api.py` is ignored by Community Cloud, so `/api/*`, Swagger UI (`/docs`) and `/healthz` do **not** exist there. Safari < 18.4 support comes from the `streamlit>=1.60,<1.68` pin (1.67.0). |
+| **EC2 / Docker / local** (FastAPI + Swagger) | `api.py` (`python api.py` or `uvicorn api:api --host 0.0.0.0 --port 8501`) | `requirements-api.txt` | Streamlit UI at `/`, FastAPI at `/api/health` and `/api/items`, Swagger UI at `/docs`, health at `/healthz`. `stx.App` injects the browser-compat polyfill, so Safari < 18.4 also works on Streamlit 1.68/1.69. |
+
+```bash
+# Streamlit Community Cloud / plain Streamlit
+pip install -r requirements.txt
+streamlit run app.py
+
+# EC2 / Docker / local: FastAPI + Streamlit + Swagger UI
+pip install -r requirements-api.txt
+PORT=8501 python api.py
+# or: uvicorn api:api --host 0.0.0.0 --port 8501
+```
+
+Streamlit Community Cloud cannot mount a FastAPI/ASGI app: it only executes the
+Streamlit script named in the app settings. If you need FastAPI endpoints or
+Swagger UI, deploy `api.py` to EC2 (or any host/container that runs uvicorn).
+
 ## A note on this demo environment
 
 `embedding_store.py` tries to load a real `sentence-transformers` model

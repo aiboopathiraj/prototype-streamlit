@@ -13,13 +13,7 @@ from __future__ import annotations
 
 import streamlit as st
 
-from pathlib import Path
 import stx
-
-def _load_items():
-    return [
-        {"data":"sample"}
-    ]
 
 st.set_page_config(page_title="streamlit-stx showcase", page_icon="sparkles", layout="wide")
 stx.setup(theme="nord")
@@ -517,28 +511,3 @@ st.caption(
     f"{st.session_state['sc_last_action']} · Clicks: {st.session_state['sc_clicks']} · "
     f"Name: {st.session_state['sc_name']}"
 )
-
-streamlit_app = stx.App(Path(__file__).with_name("app.py"))
-
-try:
-    from fastapi import FastAPI
-except ImportError:  # pragma: no cover - FastAPI is optional for the example
-    api = None
-else:
-    api = FastAPI(title="stx example API")
-    api.add_api_route("/api/ping", lambda: {"pong": True})
-
-
-    @api.get("/api/items")
-    def list_items() -> dict[str, object]:
-        return {"items": _load_items()}
-
-
-    # Mounting the Streamlit ASGI app at "/" lets FastAPI routes registered
-    # above keep precedence. The mounted app's `/healthz` is reached at
-    # `/healthz` (the mount path is stripped from the path seen by stx.App).
-    api.mount("/", streamlit_app) 
-
-
-# if __name__ == "__main__":
-#     app.run()
