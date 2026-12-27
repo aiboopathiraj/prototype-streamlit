@@ -1,196 +1,623 @@
 """
 rca_agent.py
 ============
-A LangGraph agent that turns a natural-language question like
-"Why are payment failures increasing after the latest deployment?"
-into a multi-step root-cause investigation instead of a single
-retrieve-and-answer call.
+True Agentic RAG RCA assistant orchestrated with LangGraph and backed by
+Google Gemini's free-tier API (`google-genai`, `gemini-2.5-flash`), with a
+deterministic structured offline fallback when `GEMINI_API_KEY` is unset.
 
-Graph:
+Graph topology (with reflection + self-correction loop):
 
-    START -> extract_intent -> retrieve_baseline -> retrieve_recent
-          -> correlate -> answer -> END
-
-  - extract_intent:     LLM pulls out {service, symptom, time hint} from
-                         the question
-  - retrieve_baseline:  hybrid_retrieve() scoped to BEFORE the suspected
-                         change window ("what normal looked like")
-  - retrieve_recent:    hybrid_retrieve() scoped to AFTER it ("what's
-                         happening now")
-  - correlate:           diff the two: error rate change, new error
-                         messages, deploy_version change
-  - answer:               LLM synthesizes the final explanation from the
-                         correlated evidence, citing specific log chunks
-
-Each node reads/writes a shared `RCAState` dict -- this is the core
-LangGraph pattern: a graph of pure functions over one shared state object.
+    START -> plan_investigation -> execute_retrieval -> evaluate_evidence
+                                         ^                    |
+                                         | (needs refinement) |
+                                         +--------------------+
+                                                              | (sufficient or max_iterations)
+                                                              v
+                                                      synthesize_answer -> END
 """
 
+from __future__ import annotations
+
 import json
-import os
-from datetime import datetime, timedelta
-from typing import List, Optional, TypedDict
+import re
+import time
+from collections import Counter
+from typing import Any, Dict, List, Optional, TypedDict
 
-from langgraph.graph import StateGraph, END
+from langgraph.graph import END, StateGraph
 
+from config import Settings, get_settings
 from embedding_store import HybridLogIndex
-from retriever import hybrid_retrieve
-from stream_processor import LogChunk
-
-try:
-    import anthropic
-    _client = anthropic.Anthropic() if os.environ.get("ANTHROPIC_API_KEY") else None
-except ImportError:
-    _client = None
+from retriever import RetrievedChunk, hybrid_retrieve_with_scores, retrieve_related_traces
+from stream_processor import LogChunk, compute_window_metrics
 
 
 class RCAState(TypedDict, total=False):
     question: str
     service: Optional[str]
     symptom: Optional[str]
-    split_time: Optional[str]      # the moment we treat as "before/after"
+    search_query: str
+    refined_query: Optional[str]
+    split_time: Optional[str]
+    strategy: str
+    top_k: int
+    max_iterations: int
+    iteration: int
+    next_action: str
+    sufficient: bool
     baseline_chunks: List[LogChunk]
     recent_chunks: List[LogChunk]
-    correlation: dict
+    drilldown_chunks: List[LogChunk]
+    baseline_scored: List[dict[str, Any]]
+    recent_scored: List[dict[str, Any]]
+    correlation: dict[str, Any]
+    agent_steps: List[dict[str, Any]]
+    completed_actions: List[str]
+    llm_provider: str
+    llm_model: str
+    degraded_reason: Optional[str]
     answer: str
 
 
-def _llm(prompt: str, system: str = "") -> str:
-    """Thin LLM wrapper. Falls back to a deterministic stub if no API key
-    is configured, so the graph is runnable/demoable without credentials."""
-    if _client is None:
-        return f"[LLM stub -- set ANTHROPIC_API_KEY for real output]\n{prompt[:400]}"
-    resp = _client.messages.create(
-        model="claude-sonnet-4-6",
-        max_tokens=800,
-        system=system,
-        messages=[{"role": "user", "content": prompt}],
-    )
-    return "".join(b.text for b in resp.content if b.type == "text")
+class _GeminiLLM:
+    """Thin wrapper over `google-genai` with structured JSON support and 429 retry."""
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.provider = settings.resolved_llm_provider
+        self.model = settings.gemini_model
+        self.degraded_reason: Optional[str] = None
+        self._client = None
+        self._types = None
+
+        if self.provider == "gemini" and settings.gemini_api_key:
+            try:
+                from google import genai
+                from google.genai import types
+
+                self._client = genai.Client(api_key=settings.gemini_api_key)
+                self._types = types
+            except Exception as exc:
+                self.provider = "stub"
+                self.degraded_reason = f"Gemini client init failed ({exc.__class__.__name__}: {exc})"
+        elif settings.llm_provider.lower() == "gemini" and not settings.has_gemini_key:
+            self.degraded_reason = "LLM_PROVIDER=gemini requested, but GEMINI_API_KEY is not set."
+        elif not settings.has_gemini_key:
+            self.degraded_reason = "No GEMINI_API_KEY configured; running deterministic offline agent mode."
+
+    @property
+    def is_live(self) -> bool:
+        return self._client is not None and self.provider == "gemini"
+
+    def generate_text(self, prompt: str, system: str = "", json_mode: bool = False) -> Optional[str]:
+        if not self.is_live:
+            return None
+
+        delay = 0.75
+        for attempt in range(3):
+            try:
+                cfg_kwargs: Dict[str, Any] = {
+                    "temperature": 0.1 if json_mode else 0.2,
+                    "max_output_tokens": 900,
+                }
+                if system:
+                    cfg_kwargs["system_instruction"] = system
+                if json_mode:
+                    cfg_kwargs["response_mime_type"] = "application/json"
+
+                resp = self._client.models.generate_content(
+                    model=self.model,
+                    contents=prompt,
+                    config=self._types.GenerateContentConfig(**cfg_kwargs),
+                )
+                text = getattr(resp, "text", None)
+                if text:
+                    return text.strip()
+                return None
+            except Exception as exc:  # pragma: no cover - runtime API error guard
+                msg = str(exc).lower()
+                if attempt < 2 and ("429" in msg or "quota" in msg or "rate" in msg or "503" in msg):
+                    time.sleep(delay)
+                    delay *= 2
+                    continue
+                self.degraded_reason = f"Gemini API fallback triggered ({exc.__class__.__name__}: {exc})"
+                return None
+        return None
 
 
-# ---------------------------------------------------------------------------
-# Nodes
-# ---------------------------------------------------------------------------
-
-def extract_intent(state: RCAState) -> RCAState:
-    """Pulls structured filters out of the free-text question."""
-    prompt = f"""Extract JSON with keys "service" (one of payment-service, order-service,
-auth-service, inventory-service, or null) and "symptom" (short phrase) from this
-question. Respond with ONLY the JSON object, nothing else.
-
-Question: {state['question']}"""
-    raw = _llm(prompt)
+def _parse_json_object(raw: Optional[str]) -> Optional[dict[str, Any]]:
+    if not raw:
+        return None
     try:
-        parsed = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
+        start = raw.index("{")
+        end = raw.rindex("}") + 1
+        parsed = json.loads(raw[start:end])
+        return parsed if isinstance(parsed, dict) else None
     except Exception:
-        parsed = {"service": "payment-service", "symptom": "failures"}
+        return None
+
+
+def _match_service_heuristic(question: str, available_services: List[str]) -> Optional[str]:
+    q = question.lower()
+    for svc in available_services:
+        if svc.lower() in q:
+            return svc
+        stem = svc.lower().replace("-service", "").replace("_service", "")
+        if stem and re.search(rf"\b{re.escape(stem)}\b", q):
+            return svc
+    return None
+
+
+def _extract_symptom_heuristic(question: str) -> str:
+    tokens = [
+        tok
+        for tok in re.findall(r"[a-z0-9_-]+", question.lower())
+        if tok not in {"why", "are", "is", "the", "after", "latest", "deploy", "deployment", "for", "and", "in", "to", "of"}
+    ]
+    return " ".join(tokens[:6]) or "errors failures timeout"
+
+
+def _mine_error_clues(chunks: List[LogChunk], limit: int = 4) -> List[str]:
+    """Pull salient error identifiers (exception classes, downstream services) from recent error logs."""
+    candidates: Counter[str] = Counter()
+    patterns = [
+        re.compile(r"downstream service ([a-z0-9-]+)", re.I),
+        re.compile(r"\b([A-Z][A-Za-z0-9]+Exception)\b"),
+        re.compile(r"\b([A-Z][A-Za-z0-9]+\.[a-zA-Z0-9_]+)\(\)"),
+        re.compile(r"\b(DB connection pool exhausted|Circuit breaker OPEN|gateway timeout|Retry limit exceeded)\b", re.I),
+    ]
+    for chunk in chunks:
+        for ev in chunk.events:
+            if ev.level not in {"ERROR", "CRITICAL", "FATAL"}:
+                continue
+            for pat in patterns:
+                for match in pat.findall(ev.message):
+                    candidates[match] += 1
+    return [item for item, _cnt in candidates.most_common(limit)]
+
+
+# ---------------------------------------------------------------------------
+# Graph Nodes
+# ---------------------------------------------------------------------------
+
+def plan_investigation(state: RCAState, index: HybridLogIndex, llm: _GeminiLLM) -> RCAState:
+    t0 = time.perf_counter()
+    question = state["question"]
+    available_services = index.services()
+    transitions = index.deploy_transitions()
+
+    resolved_split = state.get("split_time")
+    auto_split_used = False
+    if not resolved_split and transitions:
+        resolved_split = transitions[-1]["split_time"]
+        auto_split_used = True
+
+    service: Optional[str] = None
+    symptom: str = _extract_symptom_heuristic(question)
+    search_query: str = symptom
+    strategy: str = "comparative_deploy"
+
+    if llm.is_live:
+        prompt = (
+            "You are planning a log root-cause investigation.\n"
+            f"Available services in index: {json.dumps(available_services)}\n"
+            f"Detected deploy transitions: {json.dumps(transitions)}\n"
+            f"Question: {question}\n\n"
+            "Return strictly a JSON object with keys:\n"
+            '- "service": exact service string from available_services or null if multi-service/unclear\n'
+            '- "symptom": concise 2-6 word symptom phrase\n'
+            '- "search_query": focused keyword + error search query\n'
+            '- "strategy": one of "comparative_deploy", "trace_investigation", "error_scan"'
+        )
+        parsed = _parse_json_object(llm.generate_text(prompt, json_mode=True))
+        if parsed:
+            raw_svc = parsed.get("service")
+            service = raw_svc if raw_svc in available_services else None
+            symptom = str(parsed.get("symptom") or symptom)
+            search_query = str(parsed.get("search_query") or symptom)
+            raw_strat = str(parsed.get("strategy") or strategy)
+            if raw_strat in {"comparative_deploy", "trace_investigation", "error_scan"}:
+                strategy = raw_strat
+    else:
+        service = _match_service_heuristic(question, available_services)
+        if any(word in question.lower() for word in ("downstream", "upstream", "trace", "dependency", "across")):
+            strategy = "trace_investigation"
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+    steps = list(state.get("agent_steps") or [])
+    steps.append(
+        {
+            "iteration": 0,
+            "node": "plan_investigation",
+            "action": "plan",
+            "detail": (
+                f"Target service={service or 'all-services'}, symptom='{symptom}', "
+                f"strategy={strategy}, split_time={resolved_split or 'none'}"
+                + (" (auto-detected from deploy transition)" if auto_split_used else "")
+            ),
+            "elapsed_ms": elapsed_ms,
+        }
+    )
 
     return {
         **state,
-        "service": parsed.get("service"),
-        "symptom": parsed.get("symptom"),
-        # "latest deployment" -> split at the known deploy boundary.
-        # In production this would come from a deploy-events table/API.
-        "split_time": state.get("split_time"),
+        "service": service,
+        "symptom": symptom,
+        "search_query": search_query,
+        "split_time": resolved_split,
+        "strategy": strategy,
+        "iteration": 0,
+        "next_action": "initial_split",
+        "sufficient": False,
+        "baseline_chunks": [],
+        "recent_chunks": [],
+        "drilldown_chunks": [],
+        "baseline_scored": [],
+        "recent_scored": [],
+        "completed_actions": [],
+        "agent_steps": steps,
+        "llm_provider": "gemini" if llm.is_live else "stub",
+        "llm_model": llm.model if llm.is_live else "deterministic-offline",
+        "degraded_reason": llm.degraded_reason,
     }
 
 
-def retrieve_baseline(state: RCAState, index: HybridLogIndex) -> RCAState:
-    query = f"{state.get('symptom', '')} {state.get('service', '')} normal operation baseline"
-    chunks = hybrid_retrieve(
-        index, query, top_k=6,
-        until=state.get("split_time"),
-        service=state.get("service"),
+def _merge_scored(existing: List[LogChunk], incoming: List[RetrievedChunk]) -> List[LogChunk]:
+    by_id = {c.chunk_id: c for c in existing}
+    merged = list(existing)
+    for item in incoming:
+        if item.chunk.chunk_id not in by_id:
+            by_id[item.chunk.chunk_id] = item.chunk
+            merged.append(item.chunk)
+    return merged
+
+
+def execute_retrieval(state: RCAState, index: HybridLogIndex) -> RCAState:
+    t0 = time.perf_counter()
+    action = state.get("next_action", "initial_split")
+    iteration = int(state.get("iteration", 0))
+    top_k = int(state.get("top_k", 6))
+    service = state.get("service")
+    split_time = state.get("split_time")
+    base_query = state.get("refined_query") or state.get("search_query") or state.get("question", "")
+
+    baseline_chunks = list(state.get("baseline_chunks") or [])
+    recent_chunks = list(state.get("recent_chunks") or [])
+    drilldown_chunks = list(state.get("drilldown_chunks") or [])
+    baseline_scored = list(state.get("baseline_scored") or [])
+    recent_scored = list(state.get("recent_scored") or [])
+    completed = list(state.get("completed_actions") or [])
+    correlation = dict(state.get("correlation") or {})
+
+    detail = ""
+    if action == "initial_split":
+        correlation = compute_window_metrics(index.chunks, service=service, split_time=split_time)
+        b_query = f"{state.get('symptom', '')} {service or ''} baseline operation".strip()
+        r_query = f"{base_query} {service or ''} error failure timeout exception".strip()
+
+        b_hits = hybrid_retrieve_with_scores(
+            index, b_query, top_k=top_k, until=split_time, service=service
+        )
+        r_hits = hybrid_retrieve_with_scores(
+            index, r_query, top_k=top_k, since=split_time, service=service
+        )
+        baseline_chunks = [h.chunk for h in b_hits]
+        recent_chunks = [h.chunk for h in r_hits]
+        baseline_scored = [h.to_dict() for h in b_hits]
+        recent_scored = [h.to_dict() for h in r_hits]
+        detail = (
+            f"Pre-filtered hybrid search (service={service or 'all'}): "
+            f"{len(baseline_chunks)} baseline chunks, {len(recent_chunks)} recent chunks."
+        )
+
+    elif action == "broaden_scope":
+        service = None
+        correlation = compute_window_metrics(index.chunks, service=None, split_time=split_time)
+        b_hits = hybrid_retrieve_with_scores(
+            index, f"{state.get('symptom', '')} baseline", top_k=top_k, until=split_time, service=None
+        )
+        r_hits = hybrid_retrieve_with_scores(
+            index, f"{base_query} error failure timeout", top_k=top_k, since=split_time, service=None
+        )
+        baseline_chunks = _merge_scored(baseline_chunks, b_hits)
+        recent_chunks = _merge_scored(recent_chunks, r_hits)
+        baseline_scored = [h.to_dict() for h in b_hits]
+        recent_scored = [h.to_dict() for h in r_hits]
+        detail = (
+            f"Broadened scope across all services ({index.services()}): "
+            f"baseline total={len(baseline_chunks)}, recent total={len(recent_chunks)}."
+        )
+
+    elif action == "follow_error_clues":
+        clues = _mine_error_clues(recent_chunks)
+        clue_query = f"{base_query} {' '.join(clues)}".strip()
+        trace_related = retrieve_related_traces(index, recent_chunks, limit=top_k)
+        clue_hits = hybrid_retrieve_with_scores(
+            index, clue_query, top_k=top_k, since=split_time, service=None
+        )
+        recent_ids = {c.chunk_id for c in recent_chunks}
+        filtered_clue_hits = [h for h in clue_hits if h.chunk.chunk_id not in recent_ids]
+        merged_drill = _merge_scored(drilldown_chunks, filtered_clue_hits)
+        seen_ids = {c.chunk_id for c in merged_drill} | recent_ids
+        for chunk in trace_related:
+            if chunk.chunk_id not in seen_ids:
+                seen_ids.add(chunk.chunk_id)
+                merged_drill.append(chunk)
+        drilldown_chunks = merged_drill
+        detail = (
+            f"Followed trace_ids & error clues ({clues or ['none']}): "
+            f"added {len(drilldown_chunks)} cross-service/clue chunks."
+        )
+
+    elif action == "refine_query":
+        refined = state.get("refined_query") or f"{base_query} error exception timeout"
+        r_hits = hybrid_retrieve_with_scores(
+            index, refined, top_k=top_k, since=split_time, service=service
+        )
+        recent_chunks = _merge_scored(recent_chunks, r_hits)
+        recent_scored = [h.to_dict() for h in r_hits] or recent_scored
+        detail = f"Re-queried with '{refined}': recent chunk pool now {len(recent_chunks)}."
+
+    completed.append(action)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+    steps = list(state.get("agent_steps") or [])
+    steps.append(
+        {
+            "iteration": iteration,
+            "node": "execute_retrieval",
+            "action": action,
+            "detail": detail,
+            "elapsed_ms": elapsed_ms,
+        }
     )
-    return {**state, "baseline_chunks": chunks}
 
-
-def retrieve_recent(state: RCAState, index: HybridLogIndex) -> RCAState:
-    query = f"{state.get('symptom', '')} {state.get('service', '')} error failure timeout"
-    chunks = hybrid_retrieve(
-        index, query, top_k=6,
-        since=state.get("split_time"),
-        service=state.get("service"),
-    )
-    return {**state, "recent_chunks": chunks}
-
-
-def correlate(state: RCAState) -> RCAState:
-    """Computes concrete deltas between baseline and recent windows --
-    this is what lets the final answer say something numeric and specific
-    instead of vague LLM hand-waving."""
-    baseline = state.get("baseline_chunks", [])
-    recent = state.get("recent_chunks", [])
-
-    def error_rate(chunks: List[LogChunk]) -> float:
-        total = sum(len(c.events) for c in chunks)
-        errors = sum(c.error_count for c in chunks)
-        return errors / total if total else 0.0
-
-    baseline_versions = {c.deploy_version for c in baseline}
-    recent_versions = {c.deploy_version for c in recent}
-
-    correlation = {
-        "baseline_error_rate": round(error_rate(baseline), 3),
-        "recent_error_rate": round(error_rate(recent), 3),
-        "baseline_deploy_versions": sorted(baseline_versions),
-        "recent_deploy_versions": sorted(recent_versions),
-        "deploy_version_changed": baseline_versions != recent_versions,
+    return {
+        **state,
+        "service": service,
+        "baseline_chunks": baseline_chunks,
+        "recent_chunks": recent_chunks,
+        "drilldown_chunks": drilldown_chunks,
+        "baseline_scored": baseline_scored,
+        "recent_scored": recent_scored,
+        "correlation": correlation,
+        "completed_actions": completed,
+        "agent_steps": steps,
     }
-    return {**state, "correlation": correlation}
 
 
-def answer(state: RCAState) -> RCAState:
-    def fmt(chunks: List[LogChunk]) -> str:
-        return "\n---\n".join(c.as_text() for c in chunks) or "(none retrieved)"
+def evaluate_evidence(state: RCAState, index: HybridLogIndex, llm: _GeminiLLM) -> RCAState:
+    t0 = time.perf_counter()
+    iteration = int(state.get("iteration", 0))
+    max_iterations = int(state.get("max_iterations", 3))
+    completed = set(state.get("completed_actions") or [])
+    recent_chunks = list(state.get("recent_chunks") or [])
+    baseline_chunks = list(state.get("baseline_chunks") or [])
+    drilldown_chunks = list(state.get("drilldown_chunks") or [])
+    correlation = dict(state.get("correlation") or {})
 
-    prompt = f"""You are a root-cause-analysis assistant for a distributed system.
+    recent_error_chunks = [c for c in recent_chunks if c.error_count > 0]
+    global_errors = sum(c.error_count for c in index.chunks)
 
-Question: {state['question']}
+    sufficient = True
+    next_action = "synthesize"
+    refined_query = state.get("refined_query")
+    reason = "Retrieved baseline, recent, and quantitative correlation evidence is sufficient."
 
-Quantitative correlation:
-{json.dumps(state.get('correlation', {}), indent=2)}
+    if iteration + 1 >= max_iterations:
+        sufficient = True
+        next_action = "synthesize"
+        reason = f"Reached max_iterations={max_iterations}; synthesizing best gathered evidence."
+    elif (not recent_chunks or not recent_error_chunks) and state.get("service") and global_errors > 0 and "broaden_scope" not in completed:
+        sufficient = False
+        next_action = "broaden_scope"
+        reason = (
+            f"Scoped service '{state.get('service')}' had {len(recent_error_chunks)} error chunks, "
+            f"while index contains {global_errors} global errors; broadening to all services."
+        )
+    elif llm.is_live:
+        clues = _mine_error_clues(recent_chunks)
+        prompt = (
+            "Evaluate whether retrieved log evidence is sufficient to answer the RCA question.\n"
+            f"Question: {state['question']}\n"
+            f"Iteration: {iteration + 1} of {max_iterations}\n"
+            f"Completed actions: {sorted(completed)}\n"
+            f"Correlation summary: {json.dumps(correlation)}\n"
+            f"Baseline chunks: {len(baseline_chunks)}, Recent chunks: {len(recent_chunks)}, "
+            f"Recent error chunks: {len(recent_error_chunks)}, Drilldown chunks: {len(drilldown_chunks)}\n"
+            f"Error clues spotted: {clues}\n\n"
+            "Available next actions:\n"
+            '- "synthesize": evidence is enough to give a concrete, cited answer\n'
+            '- "follow_error_clues": trace cross-service calls or downstream error clues\n'
+            '- "broaden_scope": widen search across all services\n'
+            '- "refine_query": run a sharper keyword/semantic query\n\n'
+            'Respond strictly with JSON: {"sufficient": bool, "next_action": str, "refined_query": str|null, "reason": str}'
+        )
+        parsed = _parse_json_object(llm.generate_text(prompt, json_mode=True))
+        if parsed:
+            cand_action = str(parsed.get("next_action") or "synthesize")
+            cand_sufficient = bool(parsed.get("sufficient", True))
+            cand_reason = str(parsed.get("reason") or reason)
+            if not cand_sufficient and cand_action in {"broaden_scope", "follow_error_clues", "refine_query"}:
+                if cand_action not in completed:
+                    sufficient = False
+                    next_action = cand_action
+                    refined_query = parsed.get("refined_query") or refined_query
+                    reason = cand_reason
+                else:
+                    sufficient = True
+                    next_action = "synthesize"
+                    reason = f"Action '{cand_action}' already completed; proceeding to synthesis."
+            else:
+                sufficient = True
+                next_action = "synthesize"
+                reason = cand_reason
+    else:
+        # Deterministic agentic reflection when running offline without Gemini key
+        clues = _mine_error_clues(recent_chunks)
+        if (
+            iteration == 0
+            and "follow_error_clues" not in completed
+            and (clues or state.get("strategy") == "trace_investigation")
+            and not drilldown_chunks
+        ):
+            sufficient = False
+            next_action = "follow_error_clues"
+            refined_query = " ".join(clues) if clues else state.get("search_query")
+            reason = f"Found error clues / trace context ({clues or ['trace_investigation']}); tracing cross-service impact."
 
-BASELINE evidence (before the suspected change):
-{fmt(state.get('baseline_chunks', []))}
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+    steps = list(state.get("agent_steps") or [])
+    steps.append(
+        {
+            "iteration": iteration,
+            "node": "evaluate_evidence",
+            "action": "synthesize" if sufficient else f"reroute:{next_action}",
+            "detail": reason,
+            "elapsed_ms": elapsed_ms,
+        }
+    )
 
-RECENT evidence (after the suspected change):
-{fmt(state.get('recent_chunks', []))}
+    return {
+        **state,
+        "iteration": iteration + 1 if not sufficient else iteration,
+        "sufficient": sufficient,
+        "next_action": next_action,
+        "refined_query": refined_query,
+        "agent_steps": steps,
+        "degraded_reason": llm.degraded_reason or state.get("degraded_reason"),
+    }
 
-Write a concise root-cause explanation (max ~150 words). State the likely
-cause, cite specific evidence from the logs above, and note the error-rate
-change and deploy version change if relevant. If evidence is insufficient,
-say so plainly rather than guessing."""
 
-    result = _llm(prompt, system="You are a precise, evidence-driven SRE assistant.")
-    return {**state, "answer": result}
+def _route_after_evaluation(state: RCAState) -> str:
+    return "synthesize" if state.get("sufficient", True) else "continue"
+
+
+def _deterministic_answer(state: RCAState) -> str:
+    corr = state.get("correlation") or {}
+    b_rate = corr.get("baseline_error_rate", 0.0)
+    r_rate = corr.get("recent_error_rate", 0.0)
+    delta = corr.get("error_rate_delta", round(r_rate - b_rate, 4))
+    b_vers = corr.get("baseline_deploy_versions") or ["unknown"]
+    r_vers = corr.get("recent_deploy_versions") or ["unknown"]
+    top_errs = corr.get("top_recent_errors") or []
+    recent = state.get("recent_chunks") or []
+    drill = state.get("drilldown_chunks") or []
+    cited_ids = list(dict.fromkeys(c.chunk_id for c in (recent[:3] + drill[:2])))
+
+    top_err_str = "; ".join(f"{e['message']} ({e['count']}x)" for e in top_errs[:3]) or "no recurring error lines"
+    version_note = (
+        f"Deploy shifted from {', '.join(b_vers)} to {', '.join(r_vers)}"
+        if corr.get("deploy_version_changed")
+        else f"Deploy versions observed: {', '.join(r_vers)}"
+    )
+    return (
+        "[Deterministic Offline Synthesis — set GEMINI_API_KEY in `.env` or Streamlit Secrets for live Gemini synthesis]\n\n"
+        f"**Summary ({corr.get('scope_service', 'all-services')}):** Error rate moved from "
+        f"{b_rate:.1%} ({corr.get('baseline_errors', 0)}/{corr.get('baseline_events', 0)} events) in baseline "
+        f"to {r_rate:.1%} ({corr.get('recent_errors', 0)}/{corr.get('recent_events', 0)} events) post-split "
+        f"({delta:+.1%}). {version_note}.\n\n"
+        f"**Dominant failure signatures:** {top_err_str}.\n\n"
+        f"**Cited chunks:** {', '.join(cited_ids) if cited_ids else 'none retrieved'}."
+    )
+
+
+def synthesize_answer(state: RCAState, llm: _GeminiLLM) -> RCAState:
+    t0 = time.perf_counter()
+
+    def _fmt(chunks: List[LogChunk], limit: int = 5) -> str:
+        if not chunks:
+            return "(none retrieved)"
+        return "\n---\n".join(f"[{c.chunk_id}]\n{c.as_text()}" for c in chunks[:limit])
+
+    prompt = (
+        "You are a precise, evidence-driven SRE Root-Cause Analysis assistant.\n\n"
+        f"Question: {state['question']}\n\n"
+        "Unbiased full-window telemetry correlation:\n"
+        f"{json.dumps(state.get('correlation', {}), indent=2)}\n\n"
+        f"BASELINE evidence (before split_time={state.get('split_time')}):\n"
+        f"{_fmt(state.get('baseline_chunks', []), limit=4)}\n\n"
+        f"RECENT evidence (after split_time={state.get('split_time')}):\n"
+        f"{_fmt(state.get('recent_chunks', []), limit=5)}\n\n"
+        "CROSS-SERVICE / CLUE DRILLDOWN evidence:\n"
+        f"{_fmt(state.get('drilldown_chunks', []), limit=4)}\n\n"
+        "Write a concise root-cause analysis (~150 words max). Cite exact chunk IDs, "
+        "deploy version changes, error-rate delta from the quantitative telemetry above, "
+        "and dominant failing operations/dependencies. State clearly if evidence is insufficient."
+    )
+
+    answer_text = llm.generate_text(
+        prompt,
+        system="You synthesize root-cause explanations strictly from cited log telemetry.",
+    )
+    if not answer_text:
+        answer_text = _deterministic_answer(state)
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+    steps = list(state.get("agent_steps") or [])
+    steps.append(
+        {
+            "iteration": int(state.get("iteration", 0)),
+            "node": "synthesize_answer",
+            "action": "answer",
+            "detail": f"Generated RCA answer using {'Gemini ' + llm.model if llm.is_live else 'deterministic offline synthesizer'}.",
+            "elapsed_ms": elapsed_ms,
+        }
+    )
+
+    return {
+        **state,
+        "answer": answer_text,
+        "agent_steps": steps,
+        "llm_provider": "gemini" if llm.is_live else "stub",
+        "llm_model": llm.model if llm.is_live else "deterministic-offline",
+        "degraded_reason": llm.degraded_reason or state.get("degraded_reason"),
+    }
 
 
 # ---------------------------------------------------------------------------
-# Graph assembly
+# Graph Assembly & Entrypoint
 # ---------------------------------------------------------------------------
 
-def build_rca_graph(index: HybridLogIndex):
+def build_rca_graph(index: HybridLogIndex, settings: Optional[Settings] = None):
+    cfg = settings or getattr(index, "settings", None) or get_settings()
+    llm = _GeminiLLM(cfg)
+
     graph = StateGraph(RCAState)
+    graph.add_node("plan_investigation", lambda s: plan_investigation(s, index, llm))
+    graph.add_node("execute_retrieval", lambda s: execute_retrieval(s, index))
+    graph.add_node("evaluate_evidence", lambda s: evaluate_evidence(s, index, llm))
+    graph.add_node("synthesize_answer", lambda s: synthesize_answer(s, llm))
 
-    graph.add_node("extract_intent", extract_intent)
-    graph.add_node("retrieve_baseline", lambda s: retrieve_baseline(s, index))
-    graph.add_node("retrieve_recent", lambda s: retrieve_recent(s, index))
-    graph.add_node("correlate", correlate)
-    graph.add_node("answer", answer)
-
-    graph.set_entry_point("extract_intent")
-    graph.add_edge("extract_intent", "retrieve_baseline")
-    graph.add_edge("retrieve_baseline", "retrieve_recent")
-    graph.add_edge("retrieve_recent", "correlate")
-    graph.add_edge("correlate", "answer")
-    graph.add_edge("answer", END)
+    graph.set_entry_point("plan_investigation")
+    graph.add_edge("plan_investigation", "execute_retrieval")
+    graph.add_edge("execute_retrieval", "evaluate_evidence")
+    graph.add_conditional_edges(
+        "evaluate_evidence",
+        _route_after_evaluation,
+        {
+            "continue": "execute_retrieval",
+            "synthesize": "synthesize_answer",
+        },
+    )
+    graph.add_edge("synthesize_answer", END)
 
     return graph.compile()
 
 
-def run_rca(index: HybridLogIndex, question: str, split_time: Optional[str] = None) -> RCAState:
-    app = build_rca_graph(index)
-    initial: RCAState = {"question": question, "split_time": split_time}
+def run_rca(
+    index: HybridLogIndex,
+    question: str,
+    split_time: Optional[str] = None,
+    max_iterations: Optional[int] = None,
+    top_k: Optional[int] = None,
+    settings: Optional[Settings] = None,
+) -> RCAState:
+    cfg = settings or getattr(index, "settings", None) or get_settings()
+    app = build_rca_graph(index, settings=cfg)
+    initial: RCAState = {
+        "question": question,
+        "split_time": split_time,
+        "max_iterations": max_iterations or cfg.max_agent_iterations,
+        "top_k": top_k or cfg.default_top_k,
+    }
     return app.invoke(initial)

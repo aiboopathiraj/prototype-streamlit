@@ -1,51 +1,53 @@
 """
 main.py
 =======
-End-to-end demo of the full pipeline:
-
-    Kafka (simulated) -> Flink-style windowing -> Embeddings ->
-    Hybrid vector+BM25 index -> LangGraph RCA agent -> LLM answer
+CLI entrypoint for the Gemini + LangGraph Real-Time Agentic Log RCA pipeline.
 
 Run:
     pip install -r requirements.txt
-    export ANTHROPIC_API_KEY=sk-...   # optional, else LLM steps use a stub
+    cp .env.example .env            # add your free GEMINI_API_KEY
     python main.py
 """
 
-from log_stream import simulate_stream, DEPLOY_EVENT_INDEX
-from stream_processor import process_stream
-from embedding_store import HybridLogIndex
-from rca_agent import run_rca
+from __future__ import annotations
+
+from config import get_settings
+from rag_service import RAGService
 
 
-def main():
-    print("1) Pulling events off the (simulated) Kafka stream...")
-    events = list(simulate_stream(n_events=1000))
-    # The exact timestamp of the deploy boundary -- in a real system this
-    # would come from a deploy-events feed, not an index into the list.
-    split_time = events[DEPLOY_EVENT_INDEX].timestamp
-    print(f"   {len(events)} events pulled. Deploy boundary at {split_time}")
-
-    print("2) Flink-style filtering + semantic windowing...")
-    chunks = process_stream(events, strategy="tumbling")
-    print(f"   {len(events)} raw log lines -> {len(chunks)} semantic chunks "
-          f"({len(events)/max(len(chunks),1):.1f}x reduction before embedding)")
-
-    print("3) Embedding chunks into hybrid vector + BM25 index...")
-    index = HybridLogIndex()
-    index.add_chunks(chunks)
-    print(f"   Indexed {len(index.chunks)} chunks.")
+def main() -> None:
+    settings = get_settings()
+    print("1) Bootstrapping streaming log pipeline...")
+    service = RAGService(settings=settings, auto_bootstrap=True)
+    status = service.status()
+    print(
+        f"   {status['raw_events_count']} events -> {status['total_chunks']} semantic chunks "
+        f"({status['compression_ratio']}x compression) | split_time={status['split_time']}"
+    )
+    print(
+        f"   Embeddings: {status['embedding_provider']} ({status['embedding_model']}) | "
+        f"LLM: {status['llm_provider']} ({status['llm_model']})"
+    )
+    if status.get("degraded_reason"):
+        print(f"   Notice: {status['degraded_reason']}")
 
     question = "Why are payment failures increasing after the latest deployment?"
-    print(f"\n4) Running LangGraph RCA agent on:\n   \"{question}\"\n")
-    result = run_rca(index, question, split_time=split_time)
+    print(f"\n2) Running iterative LangGraph Agentic RCA on:\n   \"{question}\"\n")
+    result = service.investigate(question)
 
-    print("=== Correlation ===")
-    for k, v in result.get("correlation", {}).items():
+    print("=== Agent Reasoning Steps ===")
+    for step in result["agent_steps"]:
+        print(
+            f"  [iter {step['iteration']}] {step['node']} ({step['action']}, "
+            f"{step['elapsed_ms']}ms): {step['detail']}"
+        )
+
+    print("\n=== Unbiased Window Correlation ===")
+    for k, v in result["correlation"].items():
         print(f"  {k}: {v}")
 
     print("\n=== Answer ===")
-    print(result.get("answer", "(no answer produced)"))
+    print(result["answer"])
 
 
 if __name__ == "__main__":

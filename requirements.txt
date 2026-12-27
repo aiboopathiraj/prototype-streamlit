@@ -1,32 +1,26 @@
-# Core
-# Streamlit 1.60+ `streamlit run` ASGI auto-discovery (verified on 1.60.0,
-# 1.67.0 and 1.69.0) serves any of these full stacks on the single port:
-#   * app.py      — dual-mode Streamlit page script + Streamlit-parent ASGI
-#     entrypoint (st.App + streamlit_app.mount("/", api)); Swagger UI /docs.
-#     Set Community Cloud "Main file" to app.py for the full stack.
-#   * asgi_app.py — Streamlit parent (same root mount); Swagger UI /docs.
-#   * api.py      — FastAPI parent with stx.App mounted at / via
-#     api.mount("/", streamlit_app); Swagger UI /docs.
-# All expose /, /api/health, /api/items, /docs, /openapi.json and /healthz,
-# security headers and the Safari < 18.4 polyfill. Without FastAPI, app.py
-# still serves the page and /healthz. On Streamlit Community Cloud, app URLs
-# carry the Cloud prefix (page /~/+/, Swagger UI /~/+/docs); api_docs.py keeps
-# Swagger UI loading /~/+/openapi.json and calling /~/+/api/*.
-# Self-hosted/EC2/Docker/local can use either wrapper (see requirements-api.txt).
-# 1.1.2 is the latest release; 1.1.1 predates `.mount()`, so require >=1.1.2.
+# Core UI + ASGI + FastAPI (Streamlit Community Cloud & local full stack)
+# Streamlit 1.60+ auto-discovers `app.py`, `asgi_app.py`, or `api.py` and serves
+# both the streamlit-stx console and FastAPI routes (`/api/*`, `/docs`, `/~/+/docs`).
 streamlit>=1.60,<1.70
 streamlit-stx[app]>=1.1.2
-sentence-transformers==2.7.0
-faiss-cpu
-rank-bm25==0.2.2
-numpy==1.26.4
+python-dotenv>=1.0.0
+pydantic>=2.0.0
 
-# Agent orchestration
-langgraph==0.1.5
-langchain-core==0.2.5
+# Free-tier Google Gemini SDK (LLM + Matryoshka Embeddings)
+google-genai>=1.0.0
 
-# LLM client (Anthropic). Swap for openai if you prefer.
-anthropic==0.28.0
+# Agentic orchestration
+langgraph>=0.1.5
+langchain-core>=0.2.5
 
-# Optional real Kafka support (project runs fine without it, in simulate mode)
+# Hybrid dense + sparse retrieval (exact NumPy cosine search built-in)
+numpy>=1.26.4,<3.0
+rank-bm25>=0.2.2
+
+# Optional real Kafka consumption (simulator works out-of-the-box without Kafka)
 kafka-python==2.0.2
+
+# Optional accelerators / local embeddings (kept commented so pip install works
+# on Python 3.13 and Streamlit Community Cloud without swig/C++/PyTorch builds):
+# faiss-cpu
+# sentence-transformers>=2.7.0
