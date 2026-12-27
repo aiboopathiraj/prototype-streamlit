@@ -5,8 +5,14 @@ attached with ``streamlit_app.mount("/", api)`` inside upstream ``st.App``.
 Streamlit keeps ``/``, its internals and static assets; FastAPI serves its
 own routes beside it: ``/api/health``, ``/api/items``, Swagger UI at ``/docs``
 and the OpenAPI document at ``/openapi.json`` -- the same public URLs as
-``api.py``. ``/healthz``, security headers and the Safari < 18.4 browser-compat
-polyfill come from ``stx.standard_routes()`` / ``stx.standard_middleware()``.
+``api.py`` when served at the root. ``/healthz``, security headers and the
+Safari < 18.4 browser-compat polyfill come from ``stx.standard_routes()`` /
+``stx.standard_middleware()``. On Streamlit Community Cloud the public ``/``
+is the Cloud shell and the app is proxied under ``/~/+/`` (prefix stripped
+before reaching the app), so use
+``https://<app>.streamlit.app/~/+/docs`` for Swagger UI and
+``/~/+/api/health`` for FastAPI; ``api_docs.py`` derives the prefix from the
+docs page URL so "Try it out" works at both ``/docs`` and ``/~/+/docs``.
 
 Run it with Streamlit 1.60+ (``streamlit run`` auto-detects the top-level
 ``streamlit_app = st.App(...)`` assignment through ASGI discovery; verified on
@@ -87,11 +93,12 @@ if _in_streamlit_script_run():
     )
 else:
     try:
-        from fastapi import FastAPI
+        # Importing api_docs imports FastAPI too, so this stays optional.
+        from api_docs import create_api
     except ImportError:  # pragma: no cover - FastAPI is optional for this file
         api = None
     else:
-        api = FastAPI(title="stx showcase API (mounted in Streamlit)")
+        api = create_api("stx showcase API (mounted in Streamlit)")
 
         @api.get("/api/health")
         def api_health() -> dict[str, Any]:

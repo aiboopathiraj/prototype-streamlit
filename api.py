@@ -15,9 +15,14 @@ Works in all deployment styles:
   on 1.60.0, 1.67.0 and 1.69.0):** set the app's Main file to ``api.py`` and
   install ``requirements.txt``. ``streamlit run api.py`` detects the top-level
   FastAPI app and serves this ASGI app with uvicorn on its single port, so the
-  Streamlit UI, ``/api/*``, ``/docs`` and ``/healthz`` are all available on
-  the public URL. ``streamlit run app.py`` serves the same Streamlit-parent
-  full stack through its own ``streamlit_app.mount("/", api)`` call.
+  Streamlit UI, ``/api/*``, ``/docs`` and ``/healthz`` are all available.
+  Community Cloud exposes the app under its ``/~/+/`` iframe prefix (the
+  public ``/`` is the Cloud shell), so use
+  ``https://<app>.streamlit.app/~/+/docs`` for Swagger UI and
+  ``/~/+/api/health`` for FastAPI; ``api_docs.py`` makes Swagger UI and its
+  "Try it out" requests prefix-aware. ``streamlit run app.py`` serves the same
+  Streamlit-parent full stack through its own
+  ``streamlit_app.mount("/", api)`` call.
 * **Self-hosted (EC2, Docker, local):** run ``python api.py``, ``python
   app.py`` or ``uvicorn api:api --port 8501`` with ``requirements-api.txt``.
 
@@ -61,11 +66,12 @@ def _load_items() -> list[dict[str, Any]]:
 
 
 try:
-    from fastapi import FastAPI
+    # Importing api_docs imports FastAPI too, so this stays optional.
+    from api_docs import create_api
 except ImportError:  # pragma: no cover - FastAPI is optional for this file
     api = None
 else:
-    api = FastAPI(title="stx showcase API", lifespan=streamlit_app.lifespan())
+    api = create_api("stx showcase API", lifespan=streamlit_app.lifespan())
 
     @api.get("/api/health")
     def api_health() -> dict[str, Any]:

@@ -23,7 +23,14 @@ Then try::
 The FastAPI app is attached with ``streamlit_app.mount("/", api)``. Streamlit
 keeps ``/``, ``/healthz``, its internals and static assets; FastAPI serves its
 own routes beside it (``/api/health``, ``/api/items``, ``/docs``,
-``/openapi.json``). The other topology in ``api.py`` uses the matching
+``/openapi.json``). On Streamlit Community Cloud the public ``/`` is the
+Cloud shell and the app is proxied under ``/~/+/`` (the prefix is stripped
+before reaching the app), so open ``https://<app>.streamlit.app/~/+/docs``
+for Swagger UI and ``/~/+/api/health`` for FastAPI. ``api_docs.py`` derives
+that prefix from the docs page URL, so Swagger UI and "Try it out" work at
+both ``/docs`` locally and ``/~/+/docs`` on Community Cloud.
+
+The other topology in ``api.py`` uses the matching
 ``api.mount("/", streamlit_app)`` call and exposes the same URLs::
 
     streamlit run api.py      # FastAPI parent: Swagger UI at /docs
@@ -580,11 +587,12 @@ if _has_script_run_context():
     main()
 else:
     try:
-        from fastapi import FastAPI
+        # Importing api_docs imports FastAPI too, so this stays optional.
+        from api_docs import create_api
     except ImportError:  # pragma: no cover - FastAPI is optional for this file
         api = None
     else:
-        api = FastAPI(title="stx showcase API (mounted in Streamlit)")
+        api = create_api("stx showcase API (mounted in Streamlit)")
 
         @api.get("/api/health")
         def api_health() -> dict[str, Any]:
