@@ -8,11 +8,13 @@ and Streamlit Community Cloud `st.secrets`.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+import secrets
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
 
 _ENV_PATH = Path(__file__).resolve().with_name(".env")
+_EPHEMERAL_AUTH_SECRET = secrets.token_urlsafe(32)
 
 
 def _load_dotenv_file() -> None:
@@ -44,9 +46,9 @@ def _secret_lookup(key: str) -> Optional[str]:
     try:
         import streamlit as st
 
-        secrets = getattr(st, "secrets", None)
-        if secrets is not None and key in secrets:
-            val = str(secrets[key]).strip()
+        secrets_obj = getattr(st, "secrets", None)
+        if secrets_obj is not None and key in secrets_obj:
+            val = str(secrets_obj[key]).strip()
             if val:
                 return val
     except Exception:
@@ -57,6 +59,13 @@ def _secret_lookup(key: str) -> Optional[str]:
 def _read_str(key: str, default: str) -> str:
     val = _secret_lookup(key)
     return val if val is not None else default
+
+
+def _read_bool(key: str, default: bool) -> bool:
+    val = _secret_lookup(key)
+    if val is None:
+        return default
+    return val.lower() in {"1", "true", "yes", "on"}
 
 
 def _read_int(key: str, default: int, minimum: Optional[int] = None) -> int:
@@ -93,6 +102,14 @@ class Settings:
     port: int
     cors_allow_origins: str
     api_auth_token: Optional[str]
+    auth_enabled: bool = True
+    auth_db_path: str = "auth.db"
+    auth_secret_key: str = _EPHEMERAL_AUTH_SECRET
+    auth_token_ttl_minutes: int = 720
+    auth_allow_signup: bool = True
+    auth_default_signup_role: str = "analyst"
+    auth_admin_username: str = "admin"
+    auth_admin_password: Optional[str] = None
 
     @property
     def has_gemini_key(self) -> bool:
@@ -123,6 +140,15 @@ class Settings:
         origins = [o.strip() for o in self.cors_allow_origins.split(",") if o.strip()]
         return origins or ["*"]
 
+    def with_gemini_key(self, api_key: str) -> "Settings":
+        """Return a derived Settings bound to a user's BYOK Gemini key."""
+        return replace(
+            self,
+            gemini_api_key=api_key.strip(),
+            llm_provider="gemini",
+            embedding_provider="gemini",
+        )
+
 
 def get_settings() -> Settings:
     """Load and return fresh Settings."""
@@ -130,6 +156,12 @@ def get_settings() -> Settings:
     api_key = _secret_lookup("GEMINI_API_KEY") or _secret_lookup("GOOGLE_API_KEY")
     kafka_bootstrap = _secret_lookup("KAFKA_BOOTSTRAP")
     auth_token = _secret_lookup("API_AUTH_TOKEN")
+    auth_secret = _secret_lookup("AUTH_SECRET_KEY") or _EPHEMERAL_AUTH_SECRET
+    admin_password = _secret_lookup("AUTH_ADMIN_PASSWORD")
+    signup_role = _read_str("AUTH_DEFAULT_SIGNUP_ROLE", "analyst").lower()
+    if signup_role not in {"viewer", "analyst"}:
+        signup_role = "analyst"
+
     return Settings(
         gemini_api_key=api_key,
         gemini_model=_read_str("GEMINI_MODEL", "gemini-2.5-flash"),
@@ -148,4 +180,12 @@ def get_settings() -> Settings:
         port=_read_int("PORT", 8501, minimum=1),
         cors_allow_origins=_read_str("CORS_ALLOW_ORIGINS", "*"),
         api_auth_token=auth_token,
+        auth_enabled=_read_bool("AUTH_ENABLED", True),
+        auth_db_path=_read_str("AUTH_DB_PATH", "auth.db"),
+        auth_secret_key=auth_secret,
+        auth_token_ttl_minutes=_read_int("AUTH_TOKEN_TTL_MINUTES", 720, minimum=5),
+        auth_allow_signup=_read_bool("AUTH_ALLOW_SIGNUP", True),
+        auth_default_signup_role=signup_role,
+        auth_admin_username=_read_str("AUTH_ADMIN_USERNAME", "admin"),
+        auth_admin_password=admin_password,
     )

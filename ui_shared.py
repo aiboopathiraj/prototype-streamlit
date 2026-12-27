@@ -1,4 +1,4 @@
-"""Shared Streamlit + streamlit-stx session state, theme setup, and sidebar chrome."""
+"""Shared Streamlit + streamlit-stx session state, Auth/RBAC gate, BYOK, and sidebar chrome."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ from typing import Any, Optional
 import streamlit as st
 import stx
 
+from auth import AuthenticatedUser, AuthError, get_auth_manager, verify_gemini_api_key
+from config import get_settings
 from rag_service import get_rag_service
 
 PROMPT_PRESETS = [
@@ -40,10 +42,10 @@ SAMPLE_LOGS = {
         '{"timestamp":"2027-01-28T10:00:02+00:00","service":"payment-service","level":"ERROR","trace_id":"tr-901","message":"Circuit breaker OPEN for downstream service card-processor","deploy_version":"v2.4.1"}'
     ),
     "json_array": (
-        '[\n'
+        "[\n"
         '  {"timestamp":"2027-01-28T10:05:00+00:00","service":"auth-service","level":"WARN","trace_id":"tr-902","message":"JWKS key cache refresh took 890ms","deploy_version":"v2.4.1"},\n'
         '  {"timestamp":"2027-01-28T10:05:03+00:00","service":"auth-service","level":"ERROR","trace_id":"tr-902","message":"TokenSignatureException validating session token","deploy_version":"v2.4.1"}\n'
-        ']'
+        "]"
     ),
     "text": (
         "[2027-01-28T10:10:00+00:00] WARN order-service: Retrying inventory reserve call\n"
@@ -52,6 +54,11 @@ SAMPLE_LOGS = {
 }
 
 DEFAULTS: dict[str, Any] = {
+    "auth_username": None,
+    "auth_token": None,
+    "byok_gemini_key": "",
+    "byok_verified_detail": None,
+    "byok_error": None,
     "rca_question": "Why are payment failures increasing after the latest deployment?",
     "rca_strategy": "tumbling",
     "rca_n_events": 1000,
@@ -176,13 +183,158 @@ def render_flash_toast() -> None:
         st.session_state["rca_flash"] = False
 
 
+def current_user() -> Optional[AuthenticatedUser]:
+    """Return the verified current AuthenticatedUser for this Streamlit session."""
+    ensure_defaults()
+    settings = get_settings()
+    if not settings.auth_enabled:
+        return AuthenticatedUser(
+            id=0,
+            username="local-admin",
+            email="",
+            role="admin",
+            is_active=True,
+            created_at="",
+        )
+    username = st.session_state.get("auth_username")
+    if not username:
+        return None
+    user = get_auth_manager().get_user(str(username))
+    if not user or not user.is_active:
+        logout_user()
+        return None
+    return user
+
+
+def logout_user() -> None:
+    for key in ("auth_username", "auth_token", "byok_gemini_key", "byok_verified_detail", "byok_error", "rca_result"):
+        st.session_state[key] = DEFAULTS[key]
+
+
+def active_byok_key() -> Optional[str]:
+    user = current_user()
+    if not user or not user.can("byok:use"):
+        return None
+    key = str(st.session_state.get("byok_gemini_key") or "").strip()
+    return key or None
+
+
+def activate_byok_key(raw_key: str) -> dict[str, Any]:
+    """Verify a user's personal Gemini key live against Google Gemini and bind it to session."""
+    user = current_user()
+    if not user or not user.can("byok:use"):
+        err = "Your role does not permit BYOK keys (requires analyst or admin)."
+        st.session_state["byok_error"] = err
+        return {"valid": False, "error": err}
+
+    cleaned = raw_key.strip()
+    res = verify_gemini_api_key(cleaned)
+    if res.get("valid"):
+        st.session_state["byok_gemini_key"] = cleaned
+        st.session_state["byok_verified_detail"] = res["detail"]
+        st.session_state["byok_error"] = None
+        # Warm the user's BYOK index immediately so subsequent queries run on their Gemini embeddings
+        get_rag_service().status(api_key=cleaned)
+        get_auth_manager().log_audit(user.username, "byok:activate", "Activated verified BYOK Gemini key")
+        flash_message("BYOK Gemini key verified and activated")
+    else:
+        st.session_state["byok_error"] = res.get("error", "Verification failed.")
+    return res
+
+
+def clear_byok_key() -> None:
+    st.session_state["byok_gemini_key"] = ""
+    st.session_state["byok_verified_detail"] = None
+    st.session_state["byok_error"] = None
+    flash_message("Cleared session BYOK key")
+
+
+def render_auth_gate() -> Optional[AuthenticatedUser]:
+    """Render login / signup screen when unauthenticated; return user once signed in."""
+    ensure_defaults()
+    user = current_user()
+    if user is not None:
+        return user
+
+    auth = get_auth_manager()
+    settings = get_settings()
+    no_users_yet = auth.user_count() == 0
+
+    _, center, _ = st.columns([1, 2, 1])
+    with center:
+        st.title("Agentic Log RCA · Sign In")
+        st.caption("Role-based access control & personal Gemini BYOK workspace")
+
+        if no_users_yet:
+            stx.alert(
+                "First-Time Setup: Create Admin Account",
+                description="No users exist yet. Register the initial account below to become the workspace Admin.",
+                variant="info",
+                key="auth_bootstrap_alert",
+            )
+
+        tab_labels = ["Create Admin Account"] if no_users_yet else (
+            ["Sign In", "Sign Up"] if settings.auth_allow_signup else ["Sign In"]
+        )
+        tabs = st.tabs(tab_labels)
+
+        if not no_users_yet:
+            with tabs[0]:
+                with st.form("login_form", clear_on_submit=False):
+                    u_in = st.text_input("Username", key="login_username")
+                    p_in = st.text_input("Password", type="password", key="login_password")
+                    submitted = st.form_submit_button("Sign In", type="primary", use_container_width=True)
+                    if submitted:
+                        try:
+                            authed = auth.authenticate(u_in, p_in)
+                            st.session_state["auth_username"] = authed.username
+                            st.session_state["auth_token"] = auth.issue_token(authed)
+                            st.rerun()
+                        except AuthError as exc:
+                            st.error(str(exc))
+
+        if no_users_yet or settings.auth_allow_signup:
+            signup_tab = tabs[0] if no_users_yet else tabs[1]
+            with signup_tab:
+                with st.form("signup_form", clear_on_submit=False):
+                    su_user = st.text_input("Username (min 3 chars)", key="signup_username")
+                    su_email = st.text_input("Email (optional)", key="signup_email")
+                    su_pw1 = st.text_input("Password (min 8 chars)", type="password", key="signup_pw1")
+                    su_pw2 = st.text_input("Confirm Password", type="password", key="signup_pw2")
+                    submit_btn = "Create Admin & Enter" if no_users_yet else f"Create Account ({settings.auth_default_signup_role})"
+                    reg = st.form_submit_button(submit_btn, type="primary", use_container_width=True)
+                    if reg:
+                        if su_pw1 != su_pw2:
+                            st.error("Passwords do not match.")
+                        else:
+                            try:
+                                created = auth.register_user(su_user, su_pw1, email=su_email)
+                                st.session_state["auth_username"] = created.username
+                                st.session_state["auth_token"] = auth.issue_token(created)
+                                st.rerun()
+                            except (AuthError, ValueError) as exc:
+                                st.error(str(exc))
+    return None
+
+
 def run_investigation(question: str) -> None:
-    """Execute the LangGraph Agentic RCA loop and store structured results."""
+    """Execute the LangGraph Agentic RCA loop respecting RBAC and session BYOK."""
+    user = current_user()
+    if not user or not user.can("rag:investigate"):
+        flash_message("Permission denied: analyst or admin role required for RCA.")
+        return
+
     svc = get_rag_service()
     res = svc.investigate(
         question=question.strip() or DEFAULTS["rca_question"],
         max_iterations=int(st.session_state["rca_max_iters"]),
         top_k=int(st.session_state["rca_top_k"]),
+        api_key=active_byok_key(),
+    )
+    get_auth_manager().log_audit(
+        user.username,
+        "rag:investigate",
+        f"byok={res['byok_active']} question={res['question'][:60]}",
     )
     st.session_state["rca_result"] = res
     st.session_state["rca_selected_chunk"] = None
@@ -211,6 +363,10 @@ def _cb_top_k(value: float) -> None:
 
 
 def _cb_reset_stream(_value: bool = True) -> None:
+    user = current_user()
+    if not user or not user.can("stream:rebuild"):
+        flash_message("Admin permission required to reset the stream.")
+        return
     svc = get_rag_service()
     info = svc.rebuild_simulated_stream(
         n_events=int(st.session_state["rca_n_events"]),
@@ -218,26 +374,60 @@ def _cb_reset_stream(_value: bool = True) -> None:
         bucket_seconds=int(st.session_state["rca_bucket_seconds"]),
         seed=42,
     )
+    get_auth_manager().log_audit(user.username, "stream:rebuild", "Reset demo stream from sidebar")
     st.session_state["rca_result"] = None
     st.session_state["rca_selected_chunk"] = None
     st.session_state["rca_search_results"] = None
     flash_message(f"Rebuilt {info['total_chunks']} chunks from {info['raw_events_count']} events")
 
 
-def render_sidebar() -> dict[str, Any]:
-    """Render shared expandable sidebar chrome across all multipage views."""
+def render_sidebar(user: AuthenticatedUser) -> dict[str, Any]:
+    """Render shared expandable sidebar chrome with user profile, BYOK, and tuning."""
     ensure_defaults()
-    svc = get_rag_service()
-    status = svc.status()
+    byok = active_byok_key()
+    status = get_rag_service().status(api_key=byok)
 
     with st.sidebar:
         st.caption("AGENTIC LOG RCA · SUPABASE DARK")
-        if status["gemini_configured"] and not status.get("degraded_reason"):
-            stx.badge(f"Gemini: {status['llm_model']}", variant="success", dot=True, key="sb_badge")
+        role_upper = user.role.upper()
+        st.markdown(f"**{user.username}** · `{role_upper}`")
+        if st.button("Sign Out", key="sb_signout", use_container_width=True):
+            logout_user()
+            st.rerun()
+
+        st.divider()
+        if status["byok_active"] and not status.get("degraded_reason"):
+            stx.badge(f"BYOK Gemini ({status['llm_model']})", variant="success", dot=True, key="sb_badge")
+        elif status["gemini_configured"] and not status.get("degraded_reason"):
+            stx.badge(f"Server Gemini ({status['llm_model']})", variant="success", dot=True, key="sb_badge")
         else:
             stx.badge("Offline Demo Mode", variant="warning", dot=True, key="sb_badge")
 
-        st.divider()
+        if user.can("byok:use"):
+            with st.expander("BYOK Gemini Key", expanded=not bool(byok)):
+                key_input = st.text_input(
+                    "Personal Gemini API Key",
+                    value=st.session_state.get("byok_gemini_key", ""),
+                    type="password",
+                    placeholder="Paste your AI Studio key...",
+                    key="sb_byok_input",
+                )
+                c1, c2 = st.columns(2)
+                with c1:
+                    if st.button("Verify & Use", key="sb_byok_save", use_container_width=True):
+                        activate_byok_key(key_input)
+                        st.rerun()
+                with c2:
+                    if st.button("Clear", key="sb_byok_clear", use_container_width=True, disabled=not bool(byok)):
+                        clear_byok_key()
+                        st.rerun()
+                if st.session_state.get("byok_error"):
+                    st.error(st.session_state["byok_error"])
+                elif st.session_state.get("byok_verified_detail"):
+                    st.caption(st.session_state["byok_verified_detail"])
+        else:
+            st.caption("BYOK requires `analyst` or `admin` role.")
+
         st.caption(
             f"**Index:** {status['total_chunks']} chunks ({status['compression_ratio']}x)  \n"
             f"**Window:** `{status['strategy']}` · {len(status['services'])} services  \n"
@@ -261,11 +451,12 @@ def render_sidebar() -> dict[str, Any]:
                 max_value=20,
                 on_change=_cb_top_k,
             )
-            stx.button(
-                "Reset Demo Stream",
-                key="sb_btn_reset",
-                icon="refresh-cw",
-                on_click=_cb_reset_stream,
-            )
+            if user.can("stream:rebuild"):
+                stx.button(
+                    "Reset Demo Stream",
+                    key="sb_btn_reset",
+                    icon="refresh-cw",
+                    on_click=_cb_reset_stream,
+                )
 
     return status

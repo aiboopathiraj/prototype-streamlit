@@ -1,24 +1,30 @@
 """
 api_docs.py
 ===========
-Prefix-aware Swagger UI / ReDoc factory plus shared FastAPI RAG/RCA router.
-
-Supports both root hosting (`/docs`, `/api/*`) and Streamlit Community Cloud
-iframe hosting (`/~/+/docs`, `/~/+/api/*`).
+Prefix-aware Swagger UI / ReDoc factory plus shared FastAPI RAG/RCA router
+protected by JWT/HMAC Bearer Authentication, Role-Based Access Control (RBAC),
+user management, and live BYOK (`X-Gemini-Api-Key`) support.
 """
 
 from __future__ import annotations
 
-import html
 import hmac
-from typing import Any, Optional
+import html
+from typing import Annotated, Any, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_redoc_html
 from fastapi.responses import HTMLResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
+from auth import (
+    AuthenticatedUser,
+    AuthError,
+    get_auth_manager,
+    verify_gemini_api_key,
+)
 from config import get_settings
 from rag_service import get_rag_service
 
@@ -78,6 +84,35 @@ _DOCS_TEMPLATE = """<!DOCTYPE html>
 </html>
 """
 
+_BEARER_SCHEME = HTTPBearer(auto_error=False)
+
+
+class RegisterRequest(BaseModel):
+    username: str = Field(..., min_length=3, max_length=64)
+    password: str = Field(..., min_length=8, max_length=128)
+    email: str = Field(default="", max_length=120)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(..., min_length=1)
+    password: str = Field(..., min_length=1)
+
+
+class AdminCreateUserRequest(BaseModel):
+    username: str = Field(..., min_length=3, max_length=64)
+    password: str = Field(..., min_length=8, max_length=128)
+    email: str = Field(default="", max_length=120)
+    role: str = Field(default="analyst", pattern="^(viewer|analyst|admin)$")
+
+
+class AdminUpdateUserRequest(BaseModel):
+    role: Optional[str] = Field(default=None, pattern="^(viewer|analyst|admin)$")
+    is_active: Optional[bool] = None
+
+
+class BYOKVerifyRequest(BaseModel):
+    api_key: Optional[str] = None
+
 
 class SimulateStreamRequest(BaseModel):
     n_events: int = Field(default=1000, ge=20, le=20000)
@@ -111,58 +146,195 @@ class RCARequest(BaseModel):
     top_k: Optional[int] = Field(default=None, ge=1, le=25)
 
 
-def _require_optional_bearer(authorization: Optional[str] = Header(default=None)) -> None:
-    """Enforce Bearer auth on write/query routes only when API_AUTH_TOKEN is set."""
-    expected = get_settings().api_auth_token
-    if not expected:
-        return
-    if not authorization or not authorization.startswith("Bearer "):
+def _get_current_user(
+    credentials: Annotated[Optional[HTTPAuthorizationCredentials], Depends(_BEARER_SCHEME)],
+) -> AuthenticatedUser:
+    settings = get_settings()
+    if not settings.auth_enabled:
+        return AuthenticatedUser(
+            id=0,
+            username="anonymous-admin",
+            email="",
+            role="admin",
+            is_active=True,
+            created_at="",
+        )
+
+    if not credentials or not credentials.credentials:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing Bearer token",
+            detail="Authentication required. Provide Bearer token from /api/auth/login.",
+            headers={"WWW-Authenticate": "Bearer"},
         )
-    provided = authorization.removeprefix("Bearer ").strip()
-    if not hmac.compare_digest(provided, expected):
+
+    token = credentials.credentials.strip()
+    if settings.api_auth_token and hmac.compare_digest(token, settings.api_auth_token):
+        return AuthenticatedUser(
+            id=0,
+            username="service-token",
+            email="",
+            role="admin",
+            is_active=True,
+            created_at="",
+        )
+
+    try:
+        return get_auth_manager().verify_token(token)
+    except AuthError as exc:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid API token",
-        )
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+
+def _require_permission(permission: str):
+    def _dep(user: Annotated[AuthenticatedUser, Depends(_get_current_user)]) -> AuthenticatedUser:
+        if not user.can(permission):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Forbidden: role '{user.role}' lacks permission '{permission}'.",
+            )
+        return user
+
+    return _dep
 
 
 def register_rag_routes(api: FastAPI) -> FastAPI:
-    """Attach the production Agentic RAG & telemetry API routes onto `api`."""
+    """Attach auth, RBAC, BYOK, and Agentic RAG endpoints onto `api`."""
 
     @api.get("/api/health", tags=["Health"])
     def api_health() -> dict[str, Any]:
-        st = get_rag_service().status()
+        settings = get_settings()
+        svc = get_rag_service()
         return {
             "status": "ok",
-            "rows": st["total_chunks"],
-            "chunks": st["total_chunks"],
-            "events": st["raw_events_count"],
-            "services": st["services"],
-            "gemini_configured": st["gemini_configured"],
-            "llm_provider": st["llm_provider"],
-            "embedding_provider": st["embedding_provider"],
+            "auth_enabled": settings.auth_enabled,
+            "rows": len(svc.index.chunks),
+            "chunks": len(svc.index.chunks),
+            "gemini_configured": settings.has_gemini_key,
         }
 
+    # --- Auth & User Management -----------------------------------------------
+
+    @api.post("/api/auth/register", tags=["Authentication"])
+    def api_auth_register(req: RegisterRequest) -> dict[str, Any]:
+        auth = get_auth_manager()
+        try:
+            user = auth.register_user(req.username, req.password, email=req.email)
+        except AuthError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        token = auth.issue_token(user)
+        return {"access_token": token, "token_type": "bearer", "user": user.to_dict()}
+
+    @api.post("/api/auth/login", tags=["Authentication"])
+    def api_auth_login(req: LoginRequest) -> dict[str, Any]:
+        auth = get_auth_manager()
+        try:
+            user = auth.authenticate(req.username, req.password)
+        except AuthError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=str(exc),
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from exc
+        token = auth.issue_token(user)
+        return {"access_token": token, "token_type": "bearer", "user": user.to_dict()}
+
+    @api.get("/api/auth/me", tags=["Authentication"])
+    def api_auth_me(user: Annotated[AuthenticatedUser, Depends(_get_current_user)]) -> dict[str, Any]:
+        return {"user": user.to_dict()}
+
+    @api.get("/api/auth/users", tags=["Authorization (Admin)"])
+    def api_admin_list_users(
+        _admin: Annotated[AuthenticatedUser, Depends(_require_permission("users:manage"))],
+    ) -> dict[str, Any]:
+        auth = get_auth_manager()
+        return {
+            "users": [u.to_dict() for u in auth.list_users()],
+            "audit_events": auth.list_audit_events(limit=50),
+        }
+
+    @api.post("/api/auth/users", tags=["Authorization (Admin)"])
+    def api_admin_create_user(
+        req: AdminCreateUserRequest,
+        admin: Annotated[AuthenticatedUser, Depends(_require_permission("users:manage"))],
+    ) -> dict[str, Any]:
+        auth = get_auth_manager()
+        try:
+            created = auth.create_user(
+                username=req.username,
+                password=req.password,
+                email=req.email,
+                role=req.role,
+                actor=admin.username,
+            )
+        except (AuthError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"user": created.to_dict()}
+
+    @api.patch("/api/auth/users/{username}", tags=["Authorization (Admin)"])
+    def api_admin_update_user(
+        username: str,
+        req: AdminUpdateUserRequest,
+        admin: Annotated[AuthenticatedUser, Depends(_require_permission("users:manage"))],
+    ) -> dict[str, Any]:
+        auth = get_auth_manager()
+        try:
+            updated = auth.update_user(
+                username,
+                role=req.role,
+                is_active=req.is_active,
+                actor=admin.username,
+            )
+        except AuthError as exc:
+            status_code = 404 if "not found" in str(exc).lower() else 400
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        return {"user": updated.to_dict()}
+
+    # --- BYOK Verification ----------------------------------------------------
+
+    @api.post("/api/byok/verify", tags=["BYOK"])
+    def api_byok_verify(
+        user: Annotated[AuthenticatedUser, Depends(_require_permission("byok:use"))],
+        req: Optional[BYOKVerifyRequest] = None,
+        x_gemini_api_key: Annotated[Optional[str], Header(alias="X-Gemini-Api-Key")] = None,
+    ) -> dict[str, Any]:
+        candidate = (x_gemini_api_key or (req.api_key if req else None) or "").strip()
+        res = verify_gemini_api_key(candidate)
+        if not res["valid"]:
+            raise HTTPException(status_code=400, detail=res.get("error", "Invalid Gemini API key."))
+        get_auth_manager().log_audit(user.username, "byok:verify", "Verified personal Gemini key")
+        return res
+
+    # --- Protected RAG & Telemetry Endpoints ----------------------------------
+
     @api.get("/api/status", tags=["Telemetry"])
-    def api_status() -> dict[str, Any]:
-        return get_rag_service().status()
+    def api_status(
+        _user: Annotated[AuthenticatedUser, Depends(_require_permission("logs:read"))],
+        x_gemini_api_key: Annotated[Optional[str], Header(alias="X-Gemini-Api-Key")] = None,
+    ) -> dict[str, Any]:
+        return get_rag_service().status(api_key=x_gemini_api_key)
 
     @api.get("/api/items", tags=["Chunks"])
-    def api_items(limit: int = Query(default=50, ge=1, le=500)) -> dict[str, Any]:
+    def api_items(
+        _user: Annotated[AuthenticatedUser, Depends(_require_permission("logs:read"))],
+        limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    ) -> dict[str, Any]:
         svc = get_rag_service()
         chunks = svc.list_chunks(limit=limit, include_events=False)
         return {"items": chunks, "total": len(svc.index.chunks)}
 
     @api.get("/api/chunks", tags=["Chunks"])
     def api_chunks(
+        _user: Annotated[AuthenticatedUser, Depends(_require_permission("logs:read"))],
         service: Optional[str] = None,
         deploy_version: Optional[str] = None,
         errors_only: bool = False,
         include_events: bool = False,
-        limit: int = Query(default=100, ge=1, le=500),
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
     ) -> dict[str, Any]:
         svc = get_rag_service()
         rows = svc.list_chunks(
@@ -174,8 +346,12 @@ def register_rag_routes(api: FastAPI) -> FastAPI:
         )
         return {"chunks": rows, "count": len(rows)}
 
-    @api.post("/api/ingest/simulate", tags=["Ingestion"], dependencies=[Depends(_require_optional_bearer)])
-    def api_ingest_simulate(req: SimulateStreamRequest) -> dict[str, Any]:
+    @api.post("/api/ingest/simulate", tags=["Ingestion"])
+    def api_ingest_simulate(
+        req: SimulateStreamRequest,
+        admin: Annotated[AuthenticatedUser, Depends(_require_permission("stream:rebuild"))],
+    ) -> dict[str, Any]:
+        get_auth_manager().log_audit(admin.username, "stream:rebuild", f"n={req.n_events}, strategy={req.strategy}")
         return get_rag_service().rebuild_simulated_stream(
             n_events=req.n_events,
             strategy=req.strategy,
@@ -184,21 +360,35 @@ def register_rag_routes(api: FastAPI) -> FastAPI:
             use_kafka_if_configured=req.use_kafka_if_configured,
         )
 
-    @api.post("/api/ingest/logs", tags=["Ingestion"], dependencies=[Depends(_require_optional_bearer)])
-    def api_ingest_logs(req: IngestLogsRequest) -> dict[str, Any]:
+    @api.post("/api/ingest/logs", tags=["Ingestion"])
+    def api_ingest_logs(
+        req: IngestLogsRequest,
+        user: Annotated[AuthenticatedUser, Depends(_require_permission("logs:ingest"))],
+        x_gemini_api_key: Annotated[Optional[str], Header(alias="X-Gemini-Api-Key")] = None,
+    ) -> dict[str, Any]:
+        if x_gemini_api_key and not user.can("byok:use"):
+            raise HTTPException(status_code=403, detail="Role cannot use BYOK keys.")
         try:
-            return get_rag_service().ingest_logs(
+            res = get_rag_service().ingest_logs(
                 raw_text=req.raw_text,
                 default_service=req.default_service,
                 default_version=req.default_version,
                 strategy=req.strategy,
                 bucket_seconds=req.bucket_seconds,
+                api_key=x_gemini_api_key,
             )
+            get_auth_manager().log_audit(user.username, "logs:ingest", f"events={res['ingested_events']}")
+            return res
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"Invalid log payload: {exc}") from exc
 
-    @api.post("/api/retrieve", tags=["Retrieval"], dependencies=[Depends(_require_optional_bearer)])
-    def api_retrieve(req: RetrieveRequest) -> dict[str, Any]:
+    @api.post("/api/retrieve", tags=["Retrieval"])
+    def api_retrieve(
+        req: RetrieveRequest,
+        user: Annotated[AuthenticatedUser, Depends(_require_permission("rag:search"))],
+        x_gemini_api_key: Annotated[Optional[str], Header(alias="X-Gemini-Api-Key")] = None,
+    ) -> dict[str, Any]:
+        api_key = x_gemini_api_key if (x_gemini_api_key and user.can("byok:use")) else None
         hits = get_rag_service().retrieve(
             query=req.query,
             top_k=req.top_k,
@@ -206,16 +396,27 @@ def register_rag_routes(api: FastAPI) -> FastAPI:
             since=req.since,
             until=req.until,
             deploy_version=req.deploy_version,
+            api_key=api_key,
         )
-        return {"query": req.query, "count": len(hits), "results": hits}
+        return {"query": req.query, "count": len(hits), "byok_active": bool(api_key), "results": hits}
 
-    @api.post("/api/rca", tags=["Agentic RCA"], dependencies=[Depends(_require_optional_bearer)])
-    def api_rca(req: RCARequest) -> dict[str, Any]:
+    @api.post("/api/rca", tags=["Agentic RCA"])
+    def api_rca(
+        req: RCARequest,
+        user: Annotated[AuthenticatedUser, Depends(_require_permission("rag:investigate"))],
+        x_gemini_api_key: Annotated[Optional[str], Header(alias="X-Gemini-Api-Key")] = None,
+    ) -> dict[str, Any]:
+        get_auth_manager().log_audit(
+            user.username,
+            "rag:investigate",
+            f"byok={bool(x_gemini_api_key)} question={req.question[:60]}",
+        )
         return get_rag_service().investigate(
             question=req.question,
             split_time=req.split_time,
             max_iterations=req.max_iterations,
             top_k=req.top_k,
+            api_key=x_gemini_api_key,
         )
 
     return api
@@ -250,6 +451,6 @@ def create_api(title: str, **kwargs: Any) -> FastAPI:
 
 
 def create_rag_api(title: str = "Agentic Log RCA API", **kwargs: Any) -> FastAPI:
-    """Build a complete FastAPI app with prefix-aware docs + RAG/RCA routes."""
+    """Build a complete FastAPI app with prefix-aware docs + Auth/RBAC/BYOK/RAG routes."""
     api = create_api(title=title, **kwargs)
     return register_rag_routes(api)

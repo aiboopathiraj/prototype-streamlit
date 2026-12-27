@@ -3,13 +3,19 @@ rag_service.py
 ==============
 Thread-safe singleton service shared between the Streamlit UI (`app.py`),
 CLI (`main.py`), and FastAPI routes (`api_docs.py` / `api.py` / `asgi_app.py`).
+
+Supports per-user / per-request BYOK (`api_key`) so each authenticated user's
+own Gemini API key powers both embeddings (`gemini-embedding-001`) and the
+LangGraph reflection agent (`gemini-2.5-flash`) without vector-space mismatch.
 """
 
 from __future__ import annotations
 
+import hashlib
 import threading
 import time
-from typing import Any, List, Optional
+from collections import OrderedDict
+from typing import Any, List, Optional, Tuple
 
 from config import Settings, get_settings
 from embedding_store import HybridLogIndex
@@ -20,7 +26,7 @@ from stream_processor import LogChunk, compute_window_metrics, process_stream
 
 
 class RAGService:
-    """Owns the live HybridLogIndex, stream metadata, and RCA execution."""
+    """Owns the live HybridLogIndex, stream metadata, BYOK index cache, and RCA execution."""
 
     def __init__(self, settings: Optional[Settings] = None, auto_bootstrap: bool = True):
         self._lock = threading.RLock()
@@ -31,6 +37,10 @@ class RAGService:
         self.bucket_seconds: int = self.settings.default_bucket_seconds
         self.split_time: Optional[str] = None
         self.source_mode: str = "kafka" if self.settings.kafka_bootstrap else "simulated"
+        self._revision: int = 0
+        self._byok_indexes: OrderedDict[str, Tuple[int, HybridLogIndex]] = OrderedDict()
+        self._byok_cache_limit = 8
+
         if auto_bootstrap:
             self.rebuild_simulated_stream(
                 n_events=self.settings.default_stream_events,
@@ -43,6 +53,47 @@ class RAGService:
         with self._lock:
             self.settings = get_settings()
 
+    def _resolve_runtime(
+        self,
+        api_key: Optional[str] = None,
+    ) -> Tuple[HybridLogIndex, Settings, str]:
+        """Resolve `(index, settings, key_source)` for server key, BYOK, or offline mode."""
+        cleaned = api_key.strip() if api_key else ""
+        if cleaned:
+            key_fp = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+            effective = self.settings.with_gemini_key(cleaned)
+            cached = self._byok_indexes.get(key_fp)
+            if cached is not None:
+                rev, idx = cached
+                if rev != self._revision:
+                    if len(idx.chunks) > len(self.index.chunks) or any(
+                        c.chunk_id not in idx._chunk_ids for c in self.index.chunks[:1]
+                    ):
+                        idx = HybridLogIndex(settings=effective)
+                    idx.add_chunks(self.index.chunks)
+                    self._byok_indexes[key_fp] = (self._revision, idx)
+                self._byok_indexes.move_to_end(key_fp)
+                return idx, effective, "byok"
+
+            byok_idx = HybridLogIndex(settings=effective)
+            byok_idx.add_chunks(self.index.chunks)
+            self._byok_indexes[key_fp] = (self._revision, byok_idx)
+            if len(self._byok_indexes) > self._byok_cache_limit:
+                self._byok_indexes.popitem(last=False)
+            return byok_idx, effective, "byok"
+
+        # Refresh settings dynamically if server .env / st.secrets got populated
+        if not self.settings.has_gemini_key:
+            fresh = get_settings()
+            if fresh.has_gemini_key:
+                self.settings = fresh
+                rebuilt = HybridLogIndex(settings=self.settings)
+                rebuilt.add_chunks(self.index.chunks)
+                self.index = rebuilt
+
+        source = "server" if self.settings.has_gemini_key else "none"
+        return self.index, self.settings, source
+
     def rebuild_simulated_stream(
         self,
         n_events: int = 1000,
@@ -51,7 +102,7 @@ class RAGService:
         seed: Optional[int] = 42,
         use_kafka_if_configured: bool = False,
     ) -> dict[str, Any]:
-        """(Re)pull events, window into semantic chunks, and build hybrid index."""
+        """(Re)pull events, window into semantic chunks, and rebuild the hybrid index."""
         with self._lock:
             self.reload_settings()
             if use_kafka_if_configured and self.settings.kafka_bootstrap:
@@ -73,6 +124,8 @@ class RAGService:
             self.strategy = strategy
             self.bucket_seconds = bucket_seconds
             self.split_time = split_ts
+            self._revision += 1
+            self._byok_indexes.clear()
             return self.status()
 
     def ingest_logs(
@@ -82,6 +135,7 @@ class RAGService:
         default_version: str = "v1.0.0",
         strategy: Optional[str] = None,
         bucket_seconds: Optional[int] = None,
+        api_key: Optional[str] = None,
     ) -> dict[str, Any]:
         """Parse and incrementally add custom JSONL/JSON/plain logs to the active index."""
         events = parse_log_lines(
@@ -90,7 +144,7 @@ class RAGService:
             default_version=default_version,
         )
         if not events:
-            return {"ingested_events": 0, "added_chunks": 0, "status": self.status()}
+            return {"ingested_events": 0, "added_chunks": 0, "status": self.status(api_key=api_key)}
 
         with self._lock:
             strat = strategy or self.strategy
@@ -98,14 +152,17 @@ class RAGService:
             chunks = process_stream(events, strategy=strat, bucket_seconds=bucket)
             added = self.index.add_chunks(chunks)
             self.raw_events_count += len(events)
+            self._revision += 1
             transitions = self.index.deploy_transitions()
             if transitions:
                 self.split_time = transitions[-1]["split_time"]
+            if api_key:
+                self._resolve_runtime(api_key=api_key)
             return {
                 "ingested_events": len(events),
                 "candidate_chunks": len(chunks),
                 "added_chunks": added,
-                "status": self.status(),
+                "status": self.status(api_key=api_key),
             }
 
     def list_chunks(
@@ -137,10 +194,12 @@ class RAGService:
         since: Optional[str] = None,
         until: Optional[str] = None,
         deploy_version: Optional[str] = None,
+        api_key: Optional[str] = None,
     ) -> List[dict[str, Any]]:
         with self._lock:
+            idx, _cfg, _source = self._resolve_runtime(api_key=api_key)
             hits = hybrid_retrieve_with_scores(
-                self.index,
+                idx,
                 query=query,
                 top_k=top_k,
                 since=since,
@@ -156,17 +215,19 @@ class RAGService:
         split_time: Optional[str] = None,
         max_iterations: Optional[int] = None,
         top_k: Optional[int] = None,
+        api_key: Optional[str] = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         with self._lock:
+            idx, cfg, key_source = self._resolve_runtime(api_key=api_key)
             target_split = split_time if split_time is not None else self.split_time
             result = run_rca(
-                self.index,
+                idx,
                 question=question,
                 split_time=target_split,
                 max_iterations=max_iterations,
                 top_k=top_k,
-                settings=self.settings,
+                settings=cfg,
             )
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
         return {
@@ -190,16 +251,19 @@ class RAGService:
             "recent_scored": result.get("recent_scored", []),
             "llm_provider": result.get("llm_provider", "stub"),
             "llm_model": result.get("llm_model", "deterministic-offline"),
-            "embedding_provider": self.index.embedding_provider,
-            "degraded_reason": result.get("degraded_reason") or self.index.degraded_reason,
+            "embedding_provider": idx.embedding_provider,
+            "key_source": key_source,
+            "byok_active": key_source == "byok",
+            "degraded_reason": result.get("degraded_reason") or idx.degraded_reason,
             "elapsed_ms": elapsed_ms,
         }
 
-    def status(self) -> dict[str, Any]:
+    def status(self, api_key: Optional[str] = None) -> dict[str, Any]:
         with self._lock:
-            idx_summary = self.index.summary()
+            idx, cfg, key_source = self._resolve_runtime(api_key=api_key)
+            idx_summary = idx.summary()
             global_metrics = compute_window_metrics(
-                self.index.chunks,
+                idx.chunks,
                 service=None,
                 split_time=self.split_time,
             )
@@ -213,10 +277,12 @@ class RAGService:
                 "raw_events_count": self.raw_events_count,
                 "compression_ratio": compression,
                 "split_time": self.split_time,
-                "gemini_configured": self.settings.has_gemini_key,
-                "llm_provider": self.settings.resolved_llm_provider,
-                "llm_model": self.settings.gemini_model if self.settings.has_gemini_key else "deterministic-offline",
-                "embedding_model": self.settings.gemini_embedding_model if self.settings.has_gemini_key else "hashing",
+                "gemini_configured": cfg.has_gemini_key,
+                "key_source": key_source,
+                "byok_active": key_source == "byok",
+                "llm_provider": cfg.resolved_llm_provider,
+                "llm_model": cfg.gemini_model if cfg.has_gemini_key else "deterministic-offline",
+                "embedding_model": cfg.gemini_embedding_model if cfg.has_gemini_key else "hashing",
                 "global_metrics": global_metrics,
                 **idx_summary,
             }

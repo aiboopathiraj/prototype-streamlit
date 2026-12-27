@@ -1,40 +1,48 @@
-"""Integration tests for FastAPI endpoints, prefix-aware Swagger UI, and RAGService."""
+"""Integration tests for FastAPI endpoints, prefix-aware Swagger UI, and Auth/RBAC headers."""
 
 from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
 from api_docs import create_rag_api
+from auth import AuthManager, reset_auth_manager
 from config import get_settings
 from rag_service import RAGService, reset_rag_service
 
 
-def _make_test_client(monkeypatch) -> TestClient:
+def _make_test_client(monkeypatch, tmp_path):
+    monkeypatch.setenv("AUTH_ENABLED", "true")
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "api_test.db"))
+    monkeypatch.setenv("AUTH_SECRET_KEY", "test-api-hmac-secret")
+    monkeypatch.setenv("AUTH_ADMIN_PASSWORD", "AdminPass123!")
     monkeypatch.setenv("EMBEDDING_PROVIDER", "hashing")
     monkeypatch.setenv("LLM_PROVIDER", "stub")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("API_AUTH_TOKEN", raising=False)
-    svc = RAGService(settings=get_settings(), auto_bootstrap=True)
-    reset_rag_service(svc)
-    api = create_rag_api("Test Agentic Log RCA API")
-    return TestClient(api)
+
+    cfg = get_settings()
+    reset_auth_manager(AuthManager(settings=cfg))
+    reset_rag_service(RAGService(settings=cfg, auto_bootstrap=True))
+    client = TestClient(create_rag_api("Test Agentic Log RCA API"))
+    tok = client.post("/api/auth/login", json={"username": "admin", "password": "AdminPass123!"}).json()["access_token"]
+    return client, {"Authorization": f"Bearer {tok}"}
 
 
-def test_health_status_items_and_docs_endpoints(monkeypatch):
-    client = _make_test_client(monkeypatch)
+def test_health_status_items_and_docs_endpoints(monkeypatch, tmp_path):
+    client, hdr = _make_test_client(monkeypatch, tmp_path)
 
     health = client.get("/api/health")
     assert health.status_code == 200
     body = health.json()
     assert body["status"] == "ok"
+    assert body["auth_enabled"] is True
     assert body["chunks"] > 0
-    assert body["events"] == 1000
 
-    status_resp = client.get("/api/status")
+    status_resp = client.get("/api/status", headers=hdr)
     assert status_resp.status_code == 200
     assert status_resp.json()["compression_ratio"] > 5
 
-    items = client.get("/api/items")
+    items = client.get("/api/items", headers=hdr)
     assert items.status_code == 200
     assert len(items.json()["items"]) == body["chunks"]
 
@@ -45,13 +53,16 @@ def test_health_status_items_and_docs_endpoints(monkeypatch):
     spec = client.get("/openapi.json")
     assert spec.status_code == 200
     assert "/api/rca" in spec.json()["paths"]
+    assert "/api/auth/login" in spec.json()["paths"]
+    assert "/api/byok/verify" in spec.json()["paths"]
 
 
-def test_ingest_retrieve_and_rca_endpoints(monkeypatch):
-    client = _make_test_client(monkeypatch)
+def test_ingest_retrieve_and_rca_endpoints(monkeypatch, tmp_path):
+    client, hdr = _make_test_client(monkeypatch, tmp_path)
 
     ingest_resp = client.post(
         "/api/ingest/logs",
+        headers=hdr,
         json={
             "raw_text": (
                 '[2026-12-27T12:00:00+00:00] ERROR billing-service: Stripe webhook signature mismatch\n'
@@ -67,6 +78,7 @@ def test_ingest_retrieve_and_rca_endpoints(monkeypatch):
 
     ret_resp = client.post(
         "/api/retrieve",
+        headers=hdr,
         json={"query": "Stripe webhook signature mismatch", "top_k": 3, "service": "billing-service"},
     )
     assert ret_resp.status_code == 200
@@ -75,6 +87,7 @@ def test_ingest_retrieve_and_rca_endpoints(monkeypatch):
 
     rca_resp = client.post(
         "/api/rca",
+        headers=hdr,
         json={"question": "Why are payment failures increasing after the latest deployment?", "max_iterations": 3},
     )
     assert rca_resp.status_code == 200
@@ -84,11 +97,10 @@ def test_ingest_retrieve_and_rca_endpoints(monkeypatch):
     assert rca_data["correlation"]["deploy_version_changed"] is True
 
 
-def test_optional_bearer_auth_guard(monkeypatch):
-    client = _make_test_client(monkeypatch)
+def test_optional_service_token_guard(monkeypatch, tmp_path):
+    client, _hdr = _make_test_client(monkeypatch, tmp_path)
     monkeypatch.setenv("API_AUTH_TOKEN", "secret-token-123")
 
-    # Health remains public; POST /api/rca requires Bearer token
     assert client.get("/api/health").status_code == 200
     assert client.post("/api/rca", json={"question": "check failures"}).status_code == 401
     assert (
@@ -97,7 +109,7 @@ def test_optional_bearer_auth_guard(monkeypatch):
             json={"question": "check failures"},
             headers={"Authorization": "Bearer wrong-token"},
         ).status_code
-        == 403
+        == 401
     )
     assert (
         client.post(

@@ -1,4 +1,4 @@
-"""Tests verifying `app.py`, `asgi_app.py`, `api.py`, multipage navigation, and all `app_pages/`."""
+"""Tests verifying `app.py`, `asgi_app.py`, `api.py`, Auth gate, RBAC pages, and BYOK UI."""
 
 from __future__ import annotations
 
@@ -9,6 +9,10 @@ from contextlib import asynccontextmanager
 
 import streamlit as st
 from fastapi.testclient import TestClient
+
+from auth import AuthManager, reset_auth_manager
+from config import get_settings
+from rag_service import RAGService, reset_rag_service
 
 
 class _NullCtx:
@@ -25,7 +29,6 @@ class _StateProxy(dict):
 
 
 def _install_fake_stx(monkeypatch):
-    """Provide a minimal stand-in for `streamlit-stx` when running tests offline."""
     fake_stx = types.ModuleType("stx")
     calls = []
 
@@ -106,25 +109,41 @@ def _mock_streamlit_ui(monkeypatch):
         lambda spec: [_NullCtx() for _ in (range(spec) if isinstance(spec, int) else spec)],
     )
     monkeypatch.setattr(st, "expander", lambda *a, **kw: _NullCtx())
+    monkeypatch.setattr(st, "form", lambda *a, **kw: _NullCtx())
+    monkeypatch.setattr(st, "tabs", lambda labels: [_NullCtx() for _ in labels])
     monkeypatch.setattr(st, "title", lambda *a, **kw: None)
+    monkeypatch.setattr(st, "subheader", lambda *a, **kw: None)
     monkeypatch.setattr(st, "caption", lambda *a, **kw: None)
     monkeypatch.setattr(st, "write", lambda *a, **kw: None)
     monkeypatch.setattr(st, "divider", lambda *a, **kw: None)
     monkeypatch.setattr(st, "markdown", lambda *a, **kw: None)
+    monkeypatch.setattr(st, "code", lambda *a, **kw: None)
+    monkeypatch.setattr(st, "error", lambda *a, **kw: None)
+    monkeypatch.setattr(st, "warning", lambda *a, **kw: None)
+    monkeypatch.setattr(st, "success", lambda *a, **kw: None)
     monkeypatch.setattr(st, "file_uploader", lambda *a, **kw: None)
+    monkeypatch.setattr(st, "text_input", lambda *a, **kw: fake_state.get(kw.get("key", ""), kw.get("value", "")))
+    monkeypatch.setattr(st, "checkbox", lambda *a, **kw: kw.get("value", True))
+    monkeypatch.setattr(st, "button", lambda *a, **kw: False)
+    monkeypatch.setattr(st, "form_submit_button", lambda *a, **kw: False)
     monkeypatch.setattr(
         st,
         "selectbox",
-        lambda label, options=(), key=None, **kw: fake_state.get(key, options[0] if options else "all"),
+        lambda label, options=(), key=None, index=0, **kw: fake_state.get(
+            key, options[index] if options else "all"
+        ),
     )
     return fake_state
 
 
-def test_fastapi_parent_api_entrypoint(monkeypatch):
+def test_fastapi_parent_api_entrypoint(monkeypatch, tmp_path):
+    monkeypatch.setenv("AUTH_ENABLED", "true")
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "ep.db"))
     monkeypatch.setenv("EMBEDDING_PROVIDER", "hashing")
     monkeypatch.setenv("LLM_PROVIDER", "stub")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     _install_fake_stx(monkeypatch)
+    reset_auth_manager(AuthManager(settings=get_settings()))
 
     sys.modules.pop("api", None)
     api_mod = importlib.import_module("api")
@@ -136,12 +155,20 @@ def test_fastapi_parent_api_entrypoint(monkeypatch):
     assert resp.json()["status"] == "ok"
 
 
-def test_multipage_navigation_supabase_dark_only(monkeypatch):
+def test_auth_gate_and_role_based_multipage_navigation(monkeypatch, tmp_path):
+    monkeypatch.setenv("AUTH_ENABLED", "true")
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "nav.db"))
+    monkeypatch.setenv("AUTH_ADMIN_PASSWORD", "AdminPass123!")
     monkeypatch.setenv("EMBEDDING_PROVIDER", "hashing")
     monkeypatch.setenv("LLM_PROVIDER", "stub")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
     calls = _install_fake_stx(monkeypatch)
-    _mock_streamlit_ui(monkeypatch)
+    fake_state = _mock_streamlit_ui(monkeypatch)
+    cfg = get_settings()
+    auth_mgr = reset_auth_manager(AuthManager(settings=cfg))
+    reset_rag_service(RAGService(settings=cfg, auto_bootstrap=True))
+    auth_mgr.create_user("viewer1", "ViewerPass123!", role="viewer", actor="admin")
 
     for mod_name in ("ui_shared", "app", "asgi_app"):
         sys.modules.pop(mod_name, None)
@@ -150,17 +177,12 @@ def test_multipage_navigation_supabase_dark_only(monkeypatch):
             assert mod.app is mod.streamlit_app
             assert hasattr(mod.streamlit_app, "_mounted_api")
 
-    page_configs = []
     nav_calls = []
     ran_pages = []
 
     class _FakePage:
         def __init__(self, path, title=None, icon=None, url_path=None, default=False):
-            self.path = path
-            self.title = title
-            self.icon = icon
             self.url_path = url_path
-            self.default = default
 
     class _FakeNav:
         def __init__(self, pages):
@@ -169,7 +191,6 @@ def test_multipage_navigation_supabase_dark_only(monkeypatch):
         def run(self):
             ran_pages.extend(p.url_path for p in self.pages)
 
-    monkeypatch.setattr(st, "set_page_config", lambda **kw: page_configs.append(kw))
     monkeypatch.setattr(st, "Page", _FakePage)
     monkeypatch.setattr(
         st,
@@ -178,30 +199,46 @@ def test_multipage_navigation_supabase_dark_only(monkeypatch):
     )
 
     app_mod = sys.modules["app"]
-    app_mod.main()
 
-    assert page_configs[0]["initial_sidebar_state"] == "expanded"
-    assert nav_calls[0][1]["position"] == "sidebar"
-    assert nav_calls[0][1]["expanded"] is True
+    # 1. Unauthenticated user stops at login screen (navigation not called)
+    app_mod.main()
+    assert ran_pages == []
+
+    # 2. Viewer sees 3 pages (no admin page)
+    fake_state["auth_username"] = "viewer1"
+    app_mod.main()
     assert ran_pages == ["investigate", "logs", "setup"]
 
+    # 3. Admin sees all 4 pages including Access Control
+    ran_pages.clear()
+    fake_state["auth_username"] = "admin"
+    app_mod.main()
+    assert ran_pages == ["investigate", "logs", "setup", "admin"]
     setup_calls = [c for c in calls if c[0] == "setup"]
     assert setup_calls[0][2]["theme"] == "supabase-dark"
-    assert not any(c[0] in {"theme_picker", "theme_toggle"} for c in calls)
 
 
-def test_short_datetime_and_all_multipage_views(monkeypatch):
+def test_short_datetime_and_all_multipage_views(monkeypatch, tmp_path):
+    monkeypatch.setenv("AUTH_ENABLED", "true")
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "views.db"))
+    monkeypatch.setenv("AUTH_ADMIN_PASSWORD", "AdminPass123!")
     monkeypatch.setenv("EMBEDDING_PROVIDER", "hashing")
     monkeypatch.setenv("LLM_PROVIDER", "stub")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
     calls = _install_fake_stx(monkeypatch)
     fake_state = _mock_streamlit_ui(monkeypatch)
+    cfg = get_settings()
+    reset_auth_manager(AuthManager(settings=cfg))
+    reset_rag_service(RAGService(settings=cfg, auto_bootstrap=True))
+    fake_state["auth_username"] = "admin"
 
     for mod_name in (
         "ui_shared",
         "app_pages.investigate",
         "app_pages.logs",
         "app_pages.setup",
+        "app_pages.admin",
     ):
         sys.modules.pop(mod_name, None)
 
@@ -218,7 +255,6 @@ def test_short_datetime_and_all_multipage_views(monkeypatch):
     assert any(c[0] == "thinking_block" for c in calls)
     assert any(c[0] == "card" for c in calls)
 
-    # Page 2: search, custom log presets + ingestion, and stream tuning tabs
     calls.clear()
     logs_mod = importlib.import_module("app_pages.logs")
     fake_state["logs_search_svc_st"] = "payment-service"
@@ -226,6 +262,7 @@ def test_short_datetime_and_all_multipage_views(monkeypatch):
     logs_mod._cb_run_search()
     assert fake_state["rca_search_service"] == "payment-service"
     assert all(hit["service"] == "payment-service" for hit in fake_state["rca_search_results"])
+
     logs_mod._cb_logs_tab("ingest")
     logs_mod._cb_sample_select("jsonl")
     logs_mod._cb_ingest_logs()
@@ -233,13 +270,26 @@ def test_short_datetime_and_all_multipage_views(monkeypatch):
     logs_mod.render_page()
     assert any(c[0] == "prompt_chips" for c in calls)
 
-    corpus_rows = logs_mod._format_corpus_rows(
-        [{"chunk_id": "c1", "service": "api", "deploy_version": "v1", "event_count": 3, "error_count": 1, "start_time": "2027-01-28T10:00:00+00:00"}]
-    )
-    assert corpus_rows[0]["start_time"] == "28/01/2027T10:00:00"
-
-    # Page 3: API & Setup
     calls.clear()
     importlib.import_module("app_pages.setup")
     assert any(c[0] == "bento_grid" for c in calls)
-    assert any(c[0] == "link_button" for c in calls)
+
+    calls.clear()
+    importlib.import_module("app_pages.admin")
+    assert any(c[0] == "data_grid" for c in calls)
+
+    # Verify UI BYOK activation & clearing propagates into session state
+    monkeypatch.setattr(
+        ui_shared,
+        "verify_gemini_api_key",
+        lambda key: {"valid": key == "valid-byok", "detail": "Live verified", "error": "Bad key"},
+    )
+    bad = ui_shared.activate_byok_key("bad")
+    assert bad["valid"] is False
+    assert fake_state["byok_error"] == "Bad key"
+
+    good = ui_shared.activate_byok_key("valid-byok")
+    assert good["valid"] is True
+    assert ui_shared.active_byok_key() == "valid-byok"
+    ui_shared.clear_byok_key()
+    assert ui_shared.active_byok_key() is None

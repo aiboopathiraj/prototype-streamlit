@@ -1,4 +1,4 @@
-"""Page 2: Log Stream & Explorer — hybrid search, custom log ingestion, and window tuning."""
+"""Page 2: Log Stream & Explorer — hybrid search, custom log ingestion, and RBAC-gated stream tuning."""
 
 from __future__ import annotations
 
@@ -12,9 +12,12 @@ if str(_ROOT) not in sys.path:
 import streamlit as st
 import stx
 
+from auth import get_auth_manager
 from rag_service import get_rag_service
 from ui_shared import (
     SAMPLE_LOGS,
+    active_byok_key,
+    current_user,
     ensure_defaults,
     flash_message,
     format_short_dt,
@@ -55,6 +58,10 @@ def _cb_search_service() -> None:
 
 
 def _cb_run_search(_value: bool = True) -> None:
+    user = current_user()
+    if not user or not user.can("rag:search"):
+        flash_message("Permission denied.")
+        return
     svc = get_rag_service()
     service_filter = st.session_state.get("logs_search_svc_st") or st.session_state["rca_search_service"]
     st.session_state["rca_search_service"] = service_filter
@@ -62,6 +69,7 @@ def _cb_run_search(_value: bool = True) -> None:
         query=str(st.session_state["rca_search_query"]).strip() or "error",
         top_k=int(st.session_state["rca_top_k"]),
         service=None if service_filter == "all" else service_filter,
+        api_key=active_byok_key(),
     )
     st.session_state["rca_search_results"] = hits
     flash_message(f"Hybrid search returned {len(hits)} chunks")
@@ -87,6 +95,11 @@ def _cb_custom_version(value: str) -> None:
 
 
 def _ingest_text(raw_text: str) -> None:
+    user = current_user()
+    if not user or not user.can("logs:ingest"):
+        st.session_state["rca_ingest_error"] = "Permission denied: requires `analyst` or `admin` role."
+        return
+
     svc = get_rag_service()
     st.session_state["rca_ingest_error"] = None
     if not raw_text.strip():
@@ -99,11 +112,13 @@ def _ingest_text(raw_text: str) -> None:
             default_version=str(st.session_state["rca_custom_version"] or "v1.0.0"),
             strategy=str(st.session_state["rca_strategy"]),
             bucket_seconds=int(st.session_state["rca_bucket_seconds"]),
+            api_key=active_byok_key(),
         )
     except Exception as exc:
         st.session_state["rca_ingest_error"] = f"Could not parse logs: {exc}"
         return
 
+    get_auth_manager().log_audit(user.username, "logs:ingest", f"events={out['ingested_events']}")
     st.session_state["rca_ingest_report"] = {
         "ingested_events": out["ingested_events"],
         "candidate_chunks": out.get("candidate_chunks", 0),
@@ -131,6 +146,10 @@ def _cb_bucket(value: float) -> None:
 
 
 def _cb_rebuild_stream(_value: bool = True) -> None:
+    user = current_user()
+    if not user or not user.can("stream:rebuild"):
+        flash_message("Admin permission required to rebuild stream.")
+        return
     svc = get_rag_service()
     info = svc.rebuild_simulated_stream(
         n_events=int(st.session_state["rca_n_events"]),
@@ -138,6 +157,7 @@ def _cb_rebuild_stream(_value: bool = True) -> None:
         bucket_seconds=int(st.session_state["rca_bucket_seconds"]),
         seed=42,
     )
+    get_auth_manager().log_audit(user.username, "stream:rebuild", f"strategy={st.session_state['rca_strategy']}")
     st.session_state["rca_result"] = None
     st.session_state["rca_selected_chunk"] = None
     st.session_state["rca_search_results"] = None
@@ -146,36 +166,32 @@ def _cb_rebuild_stream(_value: bool = True) -> None:
 
 
 def _format_corpus_rows(rows: list[dict]) -> list[dict]:
-    formatted: list[dict] = []
-    for row in rows:
-        formatted.append(
-            {
-                "chunk_id": row["chunk_id"],
-                "service": row["service"],
-                "deploy_version": row["deploy_version"],
-                "event_count": row["event_count"],
-                "error_count": row["error_count"],
-                "start_time": format_short_dt(row["start_time"]),
-            }
-        )
-    return formatted
+    return [
+        {
+            "chunk_id": row["chunk_id"],
+            "service": row["service"],
+            "deploy_version": row["deploy_version"],
+            "event_count": row["event_count"],
+            "error_count": row["error_count"],
+            "start_time": format_short_dt(row["start_time"]),
+        }
+        for row in rows
+    ]
 
 
 def _format_search_rows(rows: list[dict]) -> list[dict]:
-    formatted: list[dict] = []
-    for row in rows:
-        formatted.append(
-            {
-                "chunk_id": row["chunk_id"],
-                "service": row["service"],
-                "deploy_version": row["deploy_version"],
-                "rrf_score": row.get("rrf_score"),
-                "error_count": row["error_count"],
-                "start_time": format_short_dt(row["start_time"]),
-                "preview": truncate_text(row.get("preview", ""), 48),
-            }
-        )
-    return formatted
+    return [
+        {
+            "chunk_id": row["chunk_id"],
+            "service": row["service"],
+            "deploy_version": row["deploy_version"],
+            "rrf_score": row.get("rrf_score"),
+            "error_count": row["error_count"],
+            "start_time": format_short_dt(row["start_time"]),
+            "preview": truncate_text(row.get("preview", ""), 48),
+        }
+        for row in rows
+    ]
 
 
 def render_page() -> None:
@@ -183,8 +199,13 @@ def render_page() -> None:
     st.session_state.setdefault("logs_active_tab", "explore")
     render_flash_toast()
 
+    user = current_user()
+    if user is None:
+        st.warning("Sign in required.")
+        return
+
     svc = get_rag_service()
-    status = svc.status()
+    status = svc.status(api_key=active_byok_key())
 
     st.title("Log Stream & Hybrid Explorer")
     st.caption(
@@ -274,6 +295,15 @@ def render_page() -> None:
         )
 
     elif active_tab == "ingest":
+        if not user.can("logs:ingest"):
+            stx.alert(
+                "Permission Required (`analyst` or `admin`)",
+                description=f"Your current role is `{user.role}`. Only `analyst` and `admin` roles can ingest new logs.",
+                variant="info",
+                key="ingest_rbac_alert",
+            )
+            return
+
         stx.prompt_chips(
             INGEST_SAMPLES,
             label="Load a ready-to-use log format sample",
@@ -352,6 +382,15 @@ def render_page() -> None:
             )
 
     elif active_tab == "stream":
+        if not user.can("stream:rebuild"):
+            stx.alert(
+                "Admin Permission Required",
+                description=f"Your role is `{user.role}`. Rebuilding or resetting the simulated log stream is restricted to `admin`.",
+                variant="info",
+                key="stream_rbac_alert",
+            )
+            return
+
         c1, c2 = st.columns(2)
         with c1:
             stx.toggle_group(

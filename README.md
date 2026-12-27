@@ -77,11 +77,13 @@ Copy [`.env.example`](.env.example) to `.env`:
 | `retriever.py` | Pre-filtered hybrid search, RRF fusion with rank telemetry, cross-service trace expansion |
 | `rca_agent.py` | Iterative LangGraph Agent (`plan_investigation` -> `execute_retrieval` <-> `evaluate_evidence` -> `synthesize_answer`) |
 | `rag_service.py` | Thread-safe singleton coordinating live indexing, ingestion, retrieval, and RCA |
-| `api_docs.py` | Shared FastAPI RAG routes + prefix-aware Swagger UI (`/docs`, `/~/+/docs`) & ReDoc |
-| `ui_shared.py` | Shared session state, callbacks, and expandable sidebar chrome |
+| `auth.py` | SQLite + PBKDF2 user store, HMAC Bearer tokens, 3-tier RBAC, live Gemini BYOK validator |
+| `api_docs.py` | Shared FastAPI Auth/RBAC/BYOK/RAG routes + prefix-aware Swagger UI (`/docs`, `/~/+/docs`) |
+| `ui_shared.py` | Shared Auth/BYOK gate, Supabase Dark styling, short datetimes, expandable sidebar |
 | `app_pages/investigate.py` | Page 1 — RCA Assistant (`prompt_chips`, answer card, `thinking_block`, citations) |
-| `app_pages/logs.py` | Page 2 — Log Stream & Hybrid Explorer (search, window tuning, custom log ingest) |
-| `app_pages/setup.py` | Page 3 — API & Gemini Setup Guide (env/Secrets check + FastAPI links) |
+| `app_pages/logs.py` | Page 2 — Log Stream & Hybrid Explorer (search, custom log upload/paste, window tuning) |
+| `app_pages/setup.py` | Page 3 — API, Bearer Token & Live Gemini BYOK Manager |
+| `app_pages/admin.py` | Page 4 — Access Control (Admin-only user/role management & security audit trail) |
 | `app.py` | Multipage `st.navigation(..., position="sidebar")` + Streamlit-parent ASGI mount |
 | `asgi_app.py` | Dedicated Streamlit-parent ASGI wrapper (`streamlit_app.mount("/", api)`) |
 | `api.py` | FastAPI-parent ASGI entrypoint (`api.mount("/", streamlit_app)`) |

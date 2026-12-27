@@ -1,4 +1,4 @@
-"""Page 3: API & Setup — Gemini Free API key setup, Streamlit Cloud guide, and FastAPI docs."""
+"""Page 3: API & BYOK — live Gemini BYOK key manager, FastAPI auth tokens, and endpoints."""
 
 from __future__ import annotations
 
@@ -13,41 +13,54 @@ import streamlit as st
 import stx
 
 from rag_service import get_rag_service
-from ui_shared import ensure_defaults, render_flash_toast
+from ui_shared import (
+    activate_byok_key,
+    active_byok_key,
+    clear_byok_key,
+    current_user,
+    ensure_defaults,
+    render_flash_toast,
+)
 
 
 def render_page() -> None:
     ensure_defaults()
     render_flash_toast()
-    status = get_rag_service().status()
+    user = current_user()
+    if user is None:
+        st.warning("Sign in required.")
+        return
 
-    st.title("API & Gemini Setup Guide")
+    byok = active_byok_key()
+    status = get_rag_service().status(api_key=byok)
+
+    st.title("API, Auth & Gemini BYOK Setup")
     st.caption(
-        "Everything needed to connect your free Google Gemini API key locally or on "
-        "Streamlit Community Cloud, plus live FastAPI endpoints."
+        "Verify and activate your personal Gemini API key (BYOK), copy your session Bearer token "
+        "for FastAPI calls, and inspect live runtime telemetry."
     )
 
     stx.bento_grid(
         [
             {
-                "title": "Gemini LLM",
-                "value": status["llm_model"],
-                "description": f"Provider: {status['llm_provider']}",
-                "tag": "Active" if status["gemini_configured"] else "Offline",
+                "title": "Active Key Source",
+                "value": status["key_source"].upper(),
+                "description": f"LLM: {status['llm_model']}",
+                "tag": "BYOK" if status["byok_active"] else "Server/Offline",
                 "icon": "sparkles",
                 "accent": "success" if status["gemini_configured"] else "primary",
                 "span": 2,
             },
             {
-                "title": "Embeddings",
-                "value": status["embedding_provider"],
-                "description": f"{status['embedding_model']} ({status['embedding_dim']}d)",
+                "title": "Signed-In User",
+                "value": user.username,
+                "description": f"Role: {user.role}",
                 "accent": "primary",
             },
             {
-                "title": "Vector Engine",
-                "value": "FAISS" if status["faiss_enabled"] else "NumPy",
-                "description": f"{status['total_chunks']} chunks indexed",
+                "title": "Embeddings",
+                "value": status["embedding_provider"],
+                "description": f"{status['embedding_dim']}d ({status['total_chunks']} chunks)",
                 "accent": "accent",
             },
         ],
@@ -57,22 +70,41 @@ def render_page() -> None:
     c1, c2 = st.columns(2)
     with c1:
         stx.card(
-            "1. Connect Free Gemini API Key",
-            subtitle="Takes less than 60 seconds",
+            "1. Bring Your Own Gemini Key (BYOK)",
+            subtitle="Live-verified against Google Gemini API",
             body=(
-                "1) Create a free API key in Google AI Studio. "
-                "2) Locally: copy `.env.example` to `.env` and set `GEMINI_API_KEY=AIza...`. "
-                "3) On Streamlit Community Cloud: open App Settings -> Secrets and paste `GEMINI_API_KEY = \"AIza...\"`."
+                "Your personal key stays strictly inside your session memory and powers both "
+                "semantic chunk embeddings (`gemini-embedding-001`) and LangGraph reasoning (`gemini-2.5-flash`)."
             ),
             items=[
-                {"label": "LLM Default", "value": "gemini-2.5-flash"},
-                {"label": "Embedding Default", "value": "gemini-embedding-001 (384d)"},
+                {"label": "Current Status", "value": "BYOK Active" if status["byok_active"] else "Not set in session"},
+                {"label": "Required Role", "value": "analyst or admin"},
             ],
-            badge="Free Tier Ready",
+            badge="Live Verified" if status["byok_active"] else "Optional",
             badge_variant="success",
             icon="key",
             key="setup_card_env",
         )
+        if user.can("byok:use"):
+            with st.form("setup_byok_form"):
+                entered_key = st.text_input(
+                    "Personal Gemini API Key",
+                    value=st.session_state.get("byok_gemini_key", ""),
+                    type="password",
+                    placeholder="Paste your key from Google AI Studio...",
+                )
+                verify_btn = st.form_submit_button("Verify & Activate BYOK", type="primary", use_container_width=True)
+                clear_btn = st.form_submit_button("Clear Session Key", use_container_width=True)
+                if verify_btn:
+                    res = activate_byok_key(entered_key)
+                    if res.get("valid"):
+                        st.success(res["detail"])
+                        st.rerun()
+                    else:
+                        st.error(res.get("error", "Invalid Gemini API key."))
+                elif clear_btn:
+                    clear_byok_key()
+                    st.rerun()
         stx.link_button(
             "Get Free Gemini Key (Google AI Studio)",
             "https://aistudio.google.com/apikey",
@@ -82,23 +114,32 @@ def render_page() -> None:
 
     with c2:
         stx.card(
-            "2. FastAPI + Swagger UI Endpoints",
-            subtitle="Served on the exact same port via ASGI mount",
+            "2. Authenticated FastAPI + BYOK Endpoints",
+            subtitle="JWT Bearer Auth + RBAC + X-Gemini-Api-Key header",
             body=(
-                "Locally Swagger UI runs at `/docs` and OpenAPI JSON at `/openapi.json`. "
-                "On Streamlit Community Cloud, prefix routes with `/~/+/` (for example `/~/+/docs` and `/~/+/api/health`)."
+                "Pass your Bearer token from `/api/auth/login` in `Authorization: Bearer <token>` and "
+                "optionally include `X-Gemini-Api-Key: <your_key>` for BYOK API calls. "
+                "Swagger UI runs at `/docs` locally and `/~/+/docs` on Community Cloud."
             ),
             items=[
-                "GET  /api/health — health & Gemini status",
-                "GET  /api/status — global metrics & transitions",
-                "POST /api/ingest/logs — stream custom logs",
-                "POST /api/retrieve — pre-filtered hybrid search",
-                "POST /api/rca — run iterative LangGraph agent",
+                "POST /api/auth/login — obtain Bearer token",
+                "POST /api/byok/verify — test X-Gemini-Api-Key live",
+                "POST /api/rca — Agentic RCA (analyst/admin)",
+                "GET  /api/auth/users — user & audit management (admin)",
             ],
-            badge="FastAPI Mounted",
+            badge="RBAC Protected",
             badge_variant="success",
             icon="rocket",
             key="setup_card_api",
+        )
+        token = st.session_state.get("auth_token") or "<obtain-via-POST-/api/auth/login>"
+        st.code(
+            f'curl -s -X POST http://127.0.0.1:8501/api/rca \\\n'
+            f'  -H "Authorization: Bearer {token}" \\\n'
+            f'  -H "X-Gemini-Api-Key: YOUR_GEMINI_KEY" \\\n'
+            f'  -H "Content-Type: application/json" \\\n'
+            f'  -d \'{{"question": "Why are payment failures increasing?"}}\'',
+            language="bash",
         )
 
     stx.separator(label="Live Runtime Status JSON", key="setup_sep_status")

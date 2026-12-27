@@ -1,0 +1,203 @@
+"""Tests for Authentication, Role-Based Authorization (RBAC), and real BYOK execution."""
+
+from __future__ import annotations
+
+import json
+import types
+
+from fastapi.testclient import TestClient
+
+from api_docs import create_rag_api
+from auth import AuthManager, reset_auth_manager, verify_gemini_api_key
+from config import get_settings
+from rag_service import RAGService, reset_rag_service
+
+
+def _setup_auth_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("AUTH_ENABLED", "true")
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth_test.db"))
+    monkeypatch.setenv("AUTH_SECRET_KEY", "test-hmac-secret-key-for-ci")
+    monkeypatch.setenv("AUTH_ADMIN_PASSWORD", "AdminPass123!")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "hashing")
+    monkeypatch.setenv("LLM_PROVIDER", "stub")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("API_AUTH_TOKEN", raising=False)
+
+    cfg = get_settings()
+    auth_mgr = reset_auth_manager(AuthManager(settings=cfg))
+    svc = reset_rag_service(RAGService(settings=cfg, auto_bootstrap=True))
+    api = create_rag_api("Test Auth+RBAC+BYOK API")
+    return TestClient(api), auth_mgr, svc
+
+
+def _login(client: TestClient, username: str, password: str) -> str:
+    resp = client.post("/api/auth/login", json={"username": username, "password": password})
+    assert resp.status_code == 200
+    return resp.json()["access_token"]
+
+
+def test_rbac_enforcement_viewer_analyst_admin(monkeypatch, tmp_path):
+    client, auth_mgr, _ = _setup_auth_env(monkeypatch, tmp_path)
+
+    # Create viewer and analyst accounts as admin
+    admin_tok = _login(client, "admin", "AdminPass123!")
+    auth_mgr.create_user("alice", "ViewerPass123!", role="viewer", actor="admin")
+    auth_mgr.create_user("bob", "AnalystPass123!", role="analyst", actor="admin")
+
+    viewer_tok = _login(client, "alice", "ViewerPass123!")
+    analyst_tok = _login(client, "bob", "AnalystPass123!")
+
+    # Unauthenticated requests are rejected (401), except /api/health
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/chunks").status_code == 401
+    assert client.post("/api/rca", json={"question": "Why errors?"}).status_code == 401
+
+    # Viewer can read chunks & search, but gets 403 on RCA, ingest, rebuild, user admin, BYOK
+    v_hdr = {"Authorization": f"Bearer {viewer_tok}"}
+    assert client.get("/api/chunks", headers=v_hdr).status_code == 200
+    assert client.post("/api/retrieve", json={"query": "payment"}, headers=v_hdr).status_code == 200
+    assert client.post("/api/rca", json={"question": "Why errors?"}, headers=v_hdr).status_code == 403
+    assert client.post("/api/ingest/logs", json={"raw_text": "ERROR api: fail"}, headers=v_hdr).status_code == 403
+    assert client.post("/api/ingest/simulate", json={"n_events": 100}, headers=v_hdr).status_code == 403
+    assert client.get("/api/auth/users", headers=v_hdr).status_code == 403
+    assert client.post("/api/byok/verify", json={"api_key": "k"}, headers=v_hdr).status_code == 403
+
+    # Analyst can run RCA, ingest logs, and verify BYOK, but gets 403 on stream rebuild & user management
+    a_hdr = {"Authorization": f"Bearer {analyst_tok}"}
+    assert client.post("/api/rca", json={"question": "Why are payment failures up?"}, headers=a_hdr).status_code == 200
+    assert client.post("/api/ingest/logs", json={"raw_text": "ERROR billing: timeout"}, headers=a_hdr).status_code == 200
+    assert client.post("/api/ingest/simulate", json={"n_events": 100}, headers=a_hdr).status_code == 403
+    assert client.get("/api/auth/users", headers=a_hdr).status_code == 403
+
+    # Admin can manage users/roles and rebuild stream
+    adm_hdr = {"Authorization": f"Bearer {admin_tok}"}
+    assert client.post("/api/ingest/simulate", json={"n_events": 120}, headers=adm_hdr).status_code == 200
+    users_resp = client.get("/api/auth/users", headers=adm_hdr)
+    assert users_resp.status_code == 200
+    assert len(users_resp.json()["users"]) == 3
+
+    # Promote viewer to analyst and verify she can now run RCA
+    patch_resp = client.patch("/api/auth/users/alice", json={"role": "analyst"}, headers=adm_hdr)
+    assert patch_resp.status_code == 200
+    assert client.post("/api/rca", json={"question": "Check errors"}, headers=v_hdr).status_code == 200
+
+
+def test_real_byok_verification_and_end_to_end_gemini_execution(monkeypatch, tmp_path):
+    client, auth_mgr, _ = _setup_auth_env(monkeypatch, tmp_path)
+    auth_mgr.create_user("analyst1", "SecretPass123!", role="analyst", actor="admin")
+    tok = _login(client, "analyst1", "SecretPass123!")
+
+    seen_api_keys = []
+
+    class _FakeEmb:
+        def __init__(self, vals):
+            self.values = vals
+
+    class _FakeModels:
+        def __init__(self, api_key):
+            self._api_key = api_key
+
+        def embed_content(self, model, contents, config):
+            if self._api_key == "invalid-key":
+                raise RuntimeError("API_KEY_INVALID")
+            seen_api_keys.append(("embed", self._api_key, len(contents)))
+            vec = [0.5] * 384
+            return types.SimpleNamespace(embeddings=[_FakeEmb(vec) for _ in contents])
+
+        def get(self, model):
+            if self._api_key == "invalid-key":
+                raise RuntimeError("API_KEY_INVALID")
+            return types.SimpleNamespace(name=f"models/{model}")
+
+        def generate_content(self, model, contents, config):
+            seen_api_keys.append(("generate", self._api_key))
+            if "planning a log root-cause" in contents:
+                txt = json.dumps(
+                    {
+                        "service": "payment-service",
+                        "symptom": "failures",
+                        "search_query": "payment error",
+                        "strategy": "comparative_deploy",
+                    }
+                )
+            elif "Evaluate whether retrieved log evidence" in contents:
+                txt = json.dumps(
+                    {
+                        "sufficient": True,
+                        "next_action": "synthesize",
+                        "refined_query": None,
+                        "reason": "Sufficient evidence gathered.",
+                    }
+                )
+            else:
+                txt = "BYOK Gemini confirmed payment-service post-deploy failure spike."
+            return types.SimpleNamespace(text=txt)
+
+    class _FakeClient:
+        def __init__(self, api_key):
+            self.models = _FakeModels(api_key)
+
+    from google import genai
+
+    monkeypatch.setattr(genai, "Client", _FakeClient)
+
+    # 1. Invalid BYOK fails live verification with 400
+    bad_res = verify_gemini_api_key("invalid-key")
+    assert bad_res["valid"] is False
+    bad_http = client.post(
+        "/api/byok/verify",
+        headers={"Authorization": f"Bearer {tok}", "X-Gemini-Api-Key": "invalid-key"},
+    )
+    assert bad_http.status_code == 400
+
+    # 2. Valid BYOK passes /api/byok/verify and powers both embeddings + LLM on /api/rca
+    good_http = client.post(
+        "/api/byok/verify",
+        headers={"Authorization": f"Bearer {tok}", "X-Gemini-Api-Key": "user-real-byok-key-99"},
+    )
+    assert good_http.status_code == 200
+    assert good_http.json()["valid"] is True
+
+    rca_http = client.post(
+        "/api/rca",
+        json={"question": "Why are payment failures spiking?"},
+        headers={"Authorization": f"Bearer {tok}", "X-Gemini-Api-Key": "user-real-byok-key-99"},
+    )
+    assert rca_http.status_code == 200
+    payload = rca_http.json()
+    assert payload["byok_active"] is True
+    assert payload["key_source"] == "byok"
+    assert payload["llm_provider"] == "gemini"
+    assert payload["embedding_provider"] == "gemini"
+    assert "BYOK Gemini confirmed" in payload["answer"]
+    assert any(call[0] == "embed" and call[1] == "user-real-byok-key-99" for call in seen_api_keys)
+    assert any(call[0] == "generate" and call[1] == "user-real-byok-key-99" for call in seen_api_keys)
+
+
+def test_first_signup_becomes_admin_and_cannot_self_escalate(monkeypatch, tmp_path):
+    monkeypatch.setenv("AUTH_ENABLED", "true")
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "fresh_auth.db"))
+    monkeypatch.setenv("AUTH_SECRET_KEY", "test-hmac-secret")
+    monkeypatch.delenv("AUTH_ADMIN_PASSWORD", raising=False)
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "hashing")
+    monkeypatch.setenv("LLM_PROVIDER", "stub")
+
+    cfg = get_settings()
+    reset_auth_manager(AuthManager(settings=cfg))
+    reset_rag_service(RAGService(settings=cfg, auto_bootstrap=False))
+    client = TestClient(create_rag_api("Test Signup API"))
+
+    # First user becomes admin automatically
+    r1 = client.post("/api/auth/register", json={"username": "founder", "password": "Password123!"})
+    assert r1.status_code == 200
+    assert r1.json()["user"]["role"] == "admin"
+
+    # Second self-registered user defaults to analyst (never admin)
+    r2 = client.post("/api/auth/register", json={"username": "teammate", "password": "Password123!"})
+    assert r2.status_code == 200
+    assert r2.json()["user"]["role"] == "analyst"
+
+    # Tampered token rejected
+    bad_tok = r2.json()["access_token"] + "tamper"
+    assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {bad_tok}"}).status_code == 401

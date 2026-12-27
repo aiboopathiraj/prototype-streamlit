@@ -5,8 +5,8 @@ Dual-mode Streamlit-parent entrypoint compatible with:
     python app.py               # Self-contained uvicorn launcher
     uvicorn app:app --port 8501
 
-Uses native ``st.navigation(..., position="sidebar")`` over ``app_pages/`` with
-an expandable sidebar, single Supabase Dark theme, and FastAPI mounted at ``/``.
+Enforces Authentication + Role-Based Authorization (RBAC) + live BYOK Gemini
+keys across an expandable sidebar and FastAPI mounted at ``/``.
 """
 
 from __future__ import annotations
@@ -23,13 +23,13 @@ from streamlit.runtime.scriptrunner import get_script_run_ctx
 
 import stx
 from config import get_settings
-from ui_shared import apply_supabase_dark_theme, render_sidebar
+from ui_shared import apply_supabase_dark_theme, render_auth_gate, render_sidebar
 
 PAGES_DIR = APP.parent / "app_pages"
 
 
 def main() -> None:
-    """Configure Supabase Dark theme, expandable sidebar, and multipage navigation."""
+    """Configure Supabase Dark theme, enforce Auth/RBAC gate, and route multipage app."""
     st.set_page_config(
         page_title="Agentic Log RCA — Gemini + LangGraph",
         page_icon=":material/auto_awesome:",
@@ -37,7 +37,12 @@ def main() -> None:
         initial_sidebar_state="expanded",
     )
     apply_supabase_dark_theme()
-    render_sidebar()
+
+    user = render_auth_gate()
+    if user is None:
+        return
+
+    render_sidebar(user)
 
     pages = [
         st.Page(
@@ -55,11 +60,21 @@ def main() -> None:
         ),
         st.Page(
             str(PAGES_DIR / "setup.py"),
-            title="API & Setup",
+            title="API & BYOK",
             icon=":material/tune:",
             url_path="setup",
         ),
     ]
+    if user.can("users:manage"):
+        pages.append(
+            st.Page(
+                str(PAGES_DIR / "admin.py"),
+                title="Access Control",
+                icon=":material/admin_panel_settings:",
+                url_path="admin",
+            )
+        )
+
     nav = st.navigation(pages, position="sidebar", expanded=True)
     nav.run()
 

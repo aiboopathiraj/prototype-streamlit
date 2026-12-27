@@ -15,6 +15,8 @@ import stx
 from rag_service import get_rag_service
 from ui_shared import (
     PROMPT_PRESETS,
+    active_byok_key,
+    current_user,
     ensure_defaults,
     format_short_dt,
     inspect_chunk_from_row,
@@ -40,7 +42,13 @@ def _cb_run_btn(_value: bool = True) -> None:
 def render_page() -> None:
     ensure_defaults()
     render_flash_toast()
-    status = get_rag_service().status()
+    user = current_user()
+    if user is None:
+        st.warning("Sign in required.")
+        return
+
+    byok = active_byok_key()
+    status = get_rag_service().status(api_key=byok)
     metrics = status.get("global_metrics", {})
 
     st.title("Agentic Log RCA Assistant")
@@ -49,12 +57,19 @@ def render_page() -> None:
         "The LangGraph agent compares pre- and post-deploy windows and cites matching log chunks."
     )
 
-    if not (status["gemini_configured"] and not status.get("degraded_reason")):
+    if status["byok_active"] and not status.get("degraded_reason"):
+        stx.alert(
+            f"BYOK Gemini Active ({status['llm_model']})",
+            description="Queries and semantic embeddings are running on your verified personal Gemini API key.",
+            variant="info",
+            key="inv_env_alert",
+        )
+    elif not (status["gemini_configured"] and not status.get("degraded_reason")):
         stx.alert(
             "Running in Offline Demo Mode",
             description=(
                 status.get("degraded_reason")
-                or "Add your free GEMINI_API_KEY in `.env` or Streamlit Cloud Secrets (see API & Setup)."
+                or "Enter your personal Gemini API key in the sidebar (BYOK Gemini Key) or configure server Secrets."
             ),
             variant="info",
             key="inv_env_alert",
@@ -98,6 +113,15 @@ def render_page() -> None:
         )
 
     stx.separator(label="Ask the Agent", key="inv_sep_ask")
+    if not user.can("rag:investigate"):
+        stx.alert(
+            "Read-Only Role (`viewer`)",
+            description="Your role allows browsing logs and running search on Log Explorer, but Agentic RCA requires `analyst` or `admin`.",
+            variant="info",
+            key="inv_rbac_alert",
+        )
+        return
+
     stx.prompt_chips(
         PROMPT_PRESETS,
         label="Try a common incident question",
@@ -142,11 +166,11 @@ def render_page() -> None:
             items=[
                 {"label": "Service Scope", "value": intent.get("service") or "all-services"},
                 {"label": "Agent Loops", "value": res["iterations_executed"]},
-                {"label": "LLM", "value": res["llm_model"]},
+                {"label": "LLM", "value": f"{res['llm_model']} ({res.get('key_source', 'none')})"},
                 {"label": "Split Time", "value": format_short_dt(intent.get("split_time"))},
             ],
             footer=f"Completed in {res['elapsed_ms']}ms | Actions: {', '.join(res.get('completed_actions', []))}",
-            badge="Deploy Shift Detected" if corr.get("deploy_version_changed") else "Analyzed",
+            badge="BYOK Active" if res.get("byok_active") else ("Deploy Shift Detected" if corr.get("deploy_version_changed") else "Analyzed"),
             badge_variant="success",
             icon="activity",
             key="inv_card_answer",
