@@ -2,7 +2,7 @@
 # Streamlit 1.60+ auto-discovers `app.py`, `asgi_app.py`, or `api.py` and serves
 # both the streamlit-stx console and FastAPI routes (`/api/*`, `/docs`, `/~/+/docs`).
 streamlit>=1.60,<1.70
-streamlit-stx[app]>=1.1.2
+streamlit-stx[app]>=1.1.3
 python-dotenv>=1.0.0
 pydantic>=2.0.0
 
