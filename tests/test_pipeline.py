@@ -179,3 +179,12 @@ def test_gemini_embedder_batches_normalizes_and_caches(monkeypatch):
     embedder.encode(["single query"])
     assert call_sizes == [2, 1, 1]
 
+
+def test_chunk_embedding_text_is_compact_to_stay_under_free_tier_tpm():
+    events = list(simulate_stream(n_events=1000, seed=42))
+    chunks = process_stream(events, strategy="tumbling", bucket_seconds=10)
+    total_embed_chars = sum(len(c.as_embedding_text()) for c in chunks)
+    total_full_chars = sum(len(c.as_text()) for c in chunks)
+    assert total_embed_chars < total_full_chars * 0.3
+    assert all(len(c.as_embedding_text()) <= 720 for c in chunks)
+

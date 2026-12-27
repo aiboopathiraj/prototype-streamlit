@@ -281,15 +281,20 @@ def test_short_datetime_and_all_multipage_views(monkeypatch, tmp_path):
     # Verify UI BYOK activation & clearing propagates into session state
     monkeypatch.setattr(
         ui_shared,
-        "verify_gemini_api_key",
-        lambda key: {"valid": key == "valid-byok", "detail": "Live verified", "error": "Bad key"},
+        "verify_provider_api_key",
+        lambda provider, key, model_name=None: {
+            "valid": key == "valid-byok",
+            "provider": provider,
+            "detail": f"Live verified ({provider})",
+            "error": "Bad key",
+        },
     )
-    bad = ui_shared.activate_byok_key("bad")
+    bad = ui_shared.activate_byok_key("bad", provider="groq")
     assert bad["valid"] is False
     assert fake_state["byok_error"] == "Bad key"
 
-    good = ui_shared.activate_byok_key("valid-byok")
+    good = ui_shared.activate_byok_key("valid-byok", provider="groq", model="llama-3.1-8b-instant")
     assert good["valid"] is True
-    assert ui_shared.active_byok_key() == "valid-byok"
+    assert ui_shared.active_byok_config() == ("valid-byok", "groq", "llama-3.1-8b-instant")
     ui_shared.clear_byok_key()
     assert ui_shared.active_byok_key() is None

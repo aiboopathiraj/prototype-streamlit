@@ -9,7 +9,14 @@ from typing import Any, Optional
 import streamlit as st
 import stx
 
-from auth import AuthenticatedUser, AuthError, get_auth_manager, verify_gemini_api_key
+from auth import (
+    DEFAULT_PROVIDER_MODELS,
+    SUPPORTED_BYOK_PROVIDERS,
+    AuthenticatedUser,
+    AuthError,
+    get_auth_manager,
+    verify_provider_api_key,
+)
 from config import get_settings
 from rag_service import get_rag_service
 
@@ -56,6 +63,8 @@ SAMPLE_LOGS = {
 DEFAULTS: dict[str, Any] = {
     "auth_username": None,
     "auth_token": None,
+    "byok_provider": "gemini",
+    "byok_model": "",
     "byok_gemini_key": "",
     "byok_verified_detail": None,
     "byok_error": None,
@@ -207,36 +216,62 @@ def current_user() -> Optional[AuthenticatedUser]:
 
 
 def logout_user() -> None:
-    for key in ("auth_username", "auth_token", "byok_gemini_key", "byok_verified_detail", "byok_error", "rca_result"):
+    for key in (
+        "auth_username",
+        "auth_token",
+        "byok_provider",
+        "byok_model",
+        "byok_gemini_key",
+        "byok_verified_detail",
+        "byok_error",
+        "rca_result",
+    ):
         st.session_state[key] = DEFAULTS[key]
 
 
-def active_byok_key() -> Optional[str]:
+def active_byok_config() -> tuple[Optional[str], Optional[str], Optional[str]]:
     user = current_user()
     if not user or not user.can("byok:use"):
-        return None
+        return None, None, None
     key = str(st.session_state.get("byok_gemini_key") or "").strip()
-    return key or None
+    if not key:
+        return None, None, None
+    provider = str(st.session_state.get("byok_provider") or "gemini").strip().lower()
+    model = str(st.session_state.get("byok_model") or "").strip() or None
+    return key, provider, model
 
 
-def activate_byok_key(raw_key: str) -> dict[str, Any]:
-    """Verify a user's personal Gemini key live against Google Gemini and bind it to session."""
+def active_byok_key() -> Optional[str]:
+    key, _prov, _model = active_byok_config()
+    return key
+
+
+def activate_byok_key(
+    raw_key: str,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+) -> dict[str, Any]:
+    """Verify a user's personal Gemini, Groq, or OpenRouter key live and bind it to session."""
     user = current_user()
     if not user or not user.can("byok:use"):
         err = "Your role does not permit BYOK keys (requires analyst or admin)."
         st.session_state["byok_error"] = err
         return {"valid": False, "error": err}
 
+    target_provider = (provider or st.session_state.get("byok_provider") or "gemini").strip().lower()
+    target_model = (model if model is not None else str(st.session_state.get("byok_model") or "")).strip() or None
     cleaned = raw_key.strip()
-    res = verify_gemini_api_key(cleaned)
+
+    res = verify_provider_api_key(target_provider, cleaned, model_name=target_model)
     if res.get("valid"):
+        st.session_state["byok_provider"] = target_provider
+        st.session_state["byok_model"] = target_model or ""
         st.session_state["byok_gemini_key"] = cleaned
         st.session_state["byok_verified_detail"] = res["detail"]
         st.session_state["byok_error"] = None
-        # Warm the user's BYOK index immediately so subsequent queries run on their Gemini embeddings
-        get_rag_service().status(api_key=cleaned)
-        get_auth_manager().log_audit(user.username, "byok:activate", "Activated verified BYOK Gemini key")
-        flash_message("BYOK Gemini key verified and activated")
+        get_rag_service().status(api_key=cleaned, provider=target_provider, model=target_model)
+        get_auth_manager().log_audit(user.username, "byok:activate", f"Activated verified {target_provider} BYOK key")
+        flash_message(f"BYOK {target_provider.upper()} key verified and activated")
     else:
         st.session_state["byok_error"] = res.get("error", "Verification failed.")
     return res
@@ -244,6 +279,7 @@ def activate_byok_key(raw_key: str) -> dict[str, Any]:
 
 def clear_byok_key() -> None:
     st.session_state["byok_gemini_key"] = ""
+    st.session_state["byok_model"] = ""
     st.session_state["byok_verified_detail"] = None
     st.session_state["byok_error"] = None
     flash_message("Cleared session BYOK key")
@@ -325,16 +361,19 @@ def run_investigation(question: str) -> None:
         return
 
     svc = get_rag_service()
+    byok_key, byok_prov, byok_model = active_byok_config()
     res = svc.investigate(
         question=question.strip() or DEFAULTS["rca_question"],
         max_iterations=int(st.session_state["rca_max_iters"]),
         top_k=int(st.session_state["rca_top_k"]),
-        api_key=active_byok_key(),
+        api_key=byok_key,
+        provider=byok_prov,
+        model=byok_model,
     )
     get_auth_manager().log_audit(
         user.username,
         "rag:investigate",
-        f"byok={res['byok_active']} question={res['question'][:60]}",
+        f"provider={res['llm_provider']} byok={res['byok_active']} question={res['question'][:60]}",
     )
     st.session_state["rca_result"] = res
     st.session_state["rca_selected_chunk"] = None
@@ -382,10 +421,10 @@ def _cb_reset_stream(_value: bool = True) -> None:
 
 
 def render_sidebar(user: AuthenticatedUser) -> dict[str, Any]:
-    """Render shared expandable sidebar chrome with user profile, BYOK, and tuning."""
+    """Render shared expandable sidebar chrome with user profile, multi-provider BYOK, and tuning."""
     ensure_defaults()
-    byok = active_byok_key()
-    status = get_rag_service().status(api_key=byok)
+    byok, byok_prov, byok_model = active_byok_config()
+    status = get_rag_service().status(api_key=byok, provider=byok_prov, model=byok_model)
 
     with st.sidebar:
         st.caption("AGENTIC LOG RCA · SUPABASE DARK")
@@ -396,26 +435,52 @@ def render_sidebar(user: AuthenticatedUser) -> dict[str, Any]:
             st.rerun()
 
         st.divider()
-        if status["byok_active"] and not status.get("degraded_reason"):
-            stx.badge(f"BYOK Gemini ({status['llm_model']})", variant="success", dot=True, key="sb_badge")
-        elif status["gemini_configured"] and not status.get("degraded_reason"):
-            stx.badge(f"Server Gemini ({status['llm_model']})", variant="success", dot=True, key="sb_badge")
+        if status["byok_active"] and status["llm_configured"]:
+            stx.badge(
+                f"BYOK {status['llm_provider'].upper()} ({status['llm_model']})",
+                variant="success",
+                dot=True,
+                key="sb_badge",
+            )
+        elif status["llm_configured"]:
+            stx.badge(
+                f"Server {status['llm_provider'].upper()} ({status['llm_model']})",
+                variant="success",
+                dot=True,
+                key="sb_badge",
+            )
         else:
             stx.badge("Offline Demo Mode", variant="warning", dot=True, key="sb_badge")
 
         if user.can("byok:use"):
-            with st.expander("BYOK Gemini Key", expanded=not bool(byok)):
+            with st.expander("BYOK API Key (Gemini / Groq / OpenRouter)", expanded=not bool(byok)):
+                prov_list = list(SUPPORTED_BYOK_PROVIDERS)
+                cur_prov = st.session_state.get("byok_provider", "gemini")
+                if cur_prov not in prov_list:
+                    cur_prov = "gemini"
+                sel_provider = st.selectbox(
+                    "LLM Provider",
+                    options=prov_list,
+                    index=prov_list.index(cur_prov),
+                    key="sb_byok_provider",
+                )
+                sel_model = st.text_input(
+                    "Model (optional)",
+                    value=st.session_state.get("byok_model", ""),
+                    placeholder=DEFAULT_PROVIDER_MODELS[sel_provider],
+                    key="sb_byok_model",
+                )
                 key_input = st.text_input(
-                    "Personal Gemini API Key",
+                    f"{sel_provider.title()} API Key",
                     value=st.session_state.get("byok_gemini_key", ""),
                     type="password",
-                    placeholder="Paste your AI Studio key...",
+                    placeholder=f"Paste your {sel_provider} key...",
                     key="sb_byok_input",
                 )
                 c1, c2 = st.columns(2)
                 with c1:
                     if st.button("Verify & Use", key="sb_byok_save", use_container_width=True):
-                        activate_byok_key(key_input)
+                        activate_byok_key(key_input, provider=sel_provider, model=sel_model)
                         st.rerun()
                 with c2:
                     if st.button("Clear", key="sb_byok_clear", use_container_width=True, disabled=not bool(byok)):

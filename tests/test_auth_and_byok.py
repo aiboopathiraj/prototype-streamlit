@@ -201,3 +201,92 @@ def test_first_signup_becomes_admin_and_cannot_self_escalate(monkeypatch, tmp_pa
     # Tampered token rejected
     bad_tok = r2.json()["access_token"] + "tamper"
     assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {bad_tok}"}).status_code == 401
+
+
+def test_groq_and_openrouter_byok_verify_and_live_agent_execution(monkeypatch, tmp_path):
+    client, auth_mgr, _ = _setup_auth_env(monkeypatch, tmp_path)
+    auth_mgr.create_user("analyst2", "SecretPass123!", role="analyst", actor="admin")
+    tok = _login(client, "analyst2", "SecretPass123!")
+
+    seen_http = []
+
+    class _FakeHttpResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    def _fake_get(url, headers=None, timeout=10.0):
+        seen_http.append(("GET", url, headers.get("Authorization")))
+        if "groq.com" in url:
+            return _FakeHttpResp(200, {"data": [{"id": "llama-3.1-8b-instant"}]})
+        if "openrouter.ai" in url:
+            return _FakeHttpResp(200, {"data": {"label": "free-key"}})
+        return _FakeHttpResp(401, {"error": "unauthorized"})
+
+    def _fake_post(url, headers=None, json=None, timeout=30.0):
+        seen_http.append(("POST", url, headers.get("Authorization"), json.get("model")))
+        user_msg = json["messages"][-1]["content"]
+        if "planning a log root-cause" in user_msg:
+            content = '{"service": "payment-service", "symptom": "failures", "search_query": "payment error", "strategy": "comparative_deploy"}'
+        elif "Evaluate whether retrieved log evidence" in user_msg:
+            content = '{"sufficient": true, "next_action": "synthesize", "refined_query": null, "reason": "Confirmed"}'
+        else:
+            content = f"Confirmed RCA via {json['model']}."
+        return _FakeHttpResp(200, {"choices": [{"message": {"content": content}}]})
+
+    import httpx
+
+    monkeypatch.setattr(httpx, "get", _fake_get)
+    monkeypatch.setattr(httpx, "post", _fake_post)
+
+    # Test Groq verify + RCA
+    g_verify = client.post(
+        "/api/byok/verify",
+        json={"provider": "groq", "api_key": "gsk_test_123", "model": "llama-3.1-8b-instant"},
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    assert g_verify.status_code == 200
+    assert g_verify.json()["provider"] == "groq"
+
+    g_rca = client.post(
+        "/api/rca",
+        json={"question": "Why are payment failures spiking?"},
+        headers={
+            "Authorization": f"Bearer {tok}",
+            "X-LLM-Provider": "groq",
+            "X-LLM-Api-Key": "gsk_test_123",
+        },
+    )
+    assert g_rca.status_code == 200
+    assert g_rca.json()["llm_provider"] == "groq"
+    assert g_rca.json()["byok_active"] is True
+    assert "Confirmed RCA via llama-3.1-8b-instant" in g_rca.json()["answer"]
+
+    # Test OpenRouter verify + RCA
+    o_verify = client.post(
+        "/api/byok/verify",
+        json={"provider": "openrouter", "api_key": "sk-or-test-456", "model": "openrouter/free"},
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    assert o_verify.status_code == 200
+    assert o_verify.json()["provider"] == "openrouter"
+
+    o_rca = client.post(
+        "/api/rca",
+        json={"question": "Why are payment failures spiking?"},
+        headers={
+            "Authorization": f"Bearer {tok}",
+            "X-LLM-Provider": "openrouter",
+            "X-LLM-Api-Key": "sk-or-test-456",
+            "X-LLM-Model": "openrouter/free",
+        },
+    )
+    assert o_rca.status_code == 200
+    assert o_rca.json()["llm_provider"] == "openrouter"
+    assert "Confirmed RCA via openrouter/free" in o_rca.json()["answer"]
+    assert any(item[1].startswith("https://api.groq.com") for item in seen_http)
+    assert any(item[1].startswith("https://openrouter.ai") for item in seen_http)
