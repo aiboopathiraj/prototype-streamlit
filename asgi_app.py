@@ -7,14 +7,19 @@ Community Cloud (``Main file = asgi_app.py``).
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 import streamlit as st
 import stx
 
 from config import get_settings
 
-APP = Path(__file__).resolve().with_name("app.py")
+APP = _ROOT / "app.py"
 
 
 def _in_streamlit_script_run() -> bool:

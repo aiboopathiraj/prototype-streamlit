@@ -11,7 +11,12 @@ an expandable sidebar, single Supabase Dark theme, and FastAPI mounted at ``/``.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
+
+APP = Path(__file__).resolve()
+if str(APP.parent) not in sys.path:
+    sys.path.insert(0, str(APP.parent))
 
 import streamlit as st
 from streamlit.runtime.scriptrunner import get_script_run_ctx
@@ -20,7 +25,6 @@ import stx
 from config import get_settings
 from ui_shared import apply_supabase_dark_theme, render_sidebar
 
-APP = Path(__file__).resolve()
 PAGES_DIR = APP.parent / "app_pages"
 
 
