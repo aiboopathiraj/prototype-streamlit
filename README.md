@@ -107,6 +107,13 @@ and ReDoc prefix-aware: they derive the mount prefix from the page URL, load
 so the same `/docs` route works locally at `/docs` and on Community Cloud at
 `/~/+/docs`.
 
+The package-level guide (with a copyable prefix-aware FastAPI docs recipe and
+the `pip install` behavior) lives in the `streamlit-stx` GitHub repo:
+[`docs/community-cloud.md`](https://github.com/aiboopathiraj/streamlit-stx/blob/main/docs/community-cloud.md).
+Plain `pip install streamlit-stx` / `pip install "streamlit-stx[app]"` now
+resolves **1.1.2**, the latest release (1.1.1 predates `.mount()`; 1.1.2
+supersedes it, and this repo requires `streamlit-stx[app]>=1.1.2`).
+
 `app.py` is dual-mode: `streamlit run app.py` discovers its top-level
 `streamlit_app = st.App(...)` and serves the full Streamlit-parent stack, and
 when Streamlit later executes `app.py` as the page script at `/` it renders
@@ -124,7 +131,7 @@ installed, the page and `/healthz` still work; the mount is skipped and
 ```bash
 # Streamlit Community Cloud: set Main file to app.py, asgi_app.py or api.py
 # in the app settings. requirements.txt installs Streamlit 1.60+ (latest
-# 1.69.x) + FastAPI (streamlit-stx[app] >= 1.1.0, != 1.1.1).
+# 1.69.x) + FastAPI (streamlit-stx[app]>=1.1.2, the latest release).
 # Locally the same commands work:
 pip install -r requirements.txt
 streamlit run app.py           # Streamlit parent: streamlit_app.mount("/", api)

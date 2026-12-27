@@ -20,5 +20,5 @@
 -r requirements.txt
 
 # Explicit FastAPI dependency (also in requirements.txt via [app]); uvicorn
-# comes with Streamlit. 1.1.1 predates `.mount()`, so exclude it.
-streamlit-stx[app]>=1.1.0,!=1.1.1
+# comes with Streamlit. 1.1.2 is the latest release; 1.1.1 predates `.mount()`.
+streamlit-stx[app]>=1.1.2

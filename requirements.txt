@@ -9,11 +9,13 @@
 #     api.mount("/", streamlit_app); Swagger UI /docs.
 # All expose /, /api/health, /api/items, /docs, /openapi.json and /healthz,
 # security headers and the Safari < 18.4 polyfill. Without FastAPI, app.py
-# still serves the page and /healthz.
+# still serves the page and /healthz. On Streamlit Community Cloud, app URLs
+# carry the Cloud prefix (page /~/+/, Swagger UI /~/+/docs); api_docs.py keeps
+# Swagger UI loading /~/+/openapi.json and calling /~/+/api/*.
 # Self-hosted/EC2/Docker/local can use either wrapper (see requirements-api.txt).
-# 1.1.1 is an earlier PyPI release that predates `.mount()`; pin/exclude it.
+# 1.1.2 is the latest release; 1.1.1 predates `.mount()`, so require >=1.1.2.
 streamlit>=1.60,<1.70
-streamlit-stx[app]>=1.1.0,!=1.1.1
+streamlit-stx[app]>=1.1.2
 sentence-transformers==2.7.0
 faiss-cpu
 rank-bm25==0.2.2
