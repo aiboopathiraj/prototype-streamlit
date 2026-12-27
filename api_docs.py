@@ -10,15 +10,18 @@ from __future__ import annotations
 
 import hmac
 import html
+import json
 from typing import Annotated, Any, Optional
+from urllib.parse import parse_qs
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_redoc_html
 from fastapi.responses import HTMLResponse
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer, OAuth2PasswordBearer
 from pydantic import BaseModel, Field
 
+import rag_service
 from auth import (
     SUPPORTED_BYOK_PROVIDERS,
     AuthenticatedUser,
@@ -35,50 +38,66 @@ _DOCS_TEMPLATE = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{title} - Swagger UI</title>
-<link type="text/css" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css">
+<link type="text/css" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui.css">
 <link rel="shortcut icon" href="https://fastapi.tiangolo.com/img/favicon.png">
 </head>
 <body>
-<div id="swagger-ui"></div>
-<script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+<div id="swagger-ui"><p style="padding:1rem;font-family:sans-serif;color:#64748b">Loading Swagger UI...</p></div>
+<script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui-bundle.js" onerror="window.__swaggerAssetError='Failed to load swagger-ui-bundle.js from CDN'"></script>
+<script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui-standalone-preset.js" onerror="window.__swaggerAssetError='Failed to load swagger-ui-standalone-preset.js from CDN'"></script>
 <script>
 (function () {{
-  // "/docs" -> "/", "/~/+/docs" (Streamlit Community Cloud) -> "/~/+/".
-  var base = window.location.pathname.replace(/\\/docs\\/?$/, "/");
-  var specUrl = base + "openapi.json";
-  var serverUrl = base === "/" ? "/" : base.replace(/\\/$/, "");
+  var root = document.getElementById("swagger-ui");
+  if (window.__swaggerAssetError || typeof SwaggerUIBundle === "undefined") {{
+    root.innerHTML = "<pre style='color:#b91c1c;padding:1rem'>" + (window.__swaggerAssetError || "SwaggerUIBundle failed to load.") + "</pre>";
+    return;
+  }}
 
-  fetch(specUrl, {{ credentials: "same-origin" }})
-    .then(function (response) {{
-      if (!response.ok) {{
-        throw new Error("HTTP " + response.status + " fetching " + specUrl);
+  // "/docs" -> "", "/~/+/docs" (Streamlit Community Cloud) -> "/~/+".
+  var base = window.location.pathname.replace(/\\/docs\\/?$/, "/");
+  var prefix = base === "/" ? "" : base.replace(/\\/$/, "");
+  var spec = {spec_json};
+  spec.servers = [{{ url: prefix || "/" }}];
+
+  if (
+    spec.components &&
+    spec.components.securitySchemes &&
+    spec.components.securitySchemes.OAuth2PasswordBearer &&
+    spec.components.securitySchemes.OAuth2PasswordBearer.flows &&
+    spec.components.securitySchemes.OAuth2PasswordBearer.flows.password
+  ) {{
+    spec.components.securitySchemes.OAuth2PasswordBearer.flows.password.tokenUrl =
+      prefix + "/api/auth/token";
+  }}
+
+  window.ui = SwaggerUIBundle({{
+    spec: spec,
+    dom_id: "#swagger-ui",
+    layout: "BaseLayout",
+    deepLinking: true,
+    persistAuthorization: true,
+    tryItOutEnabled: true,
+    showExtensions: true,
+    showCommonExtensions: true,
+    presets: [
+      SwaggerUIBundle.presets.apis,
+      typeof SwaggerUIStandalonePreset !== "undefined"
+        ? SwaggerUIStandalonePreset
+        : SwaggerUIBundle.SwaggerUIStandalonePreset
+    ],
+    requestInterceptor: function (req) {{
+      req.credentials = "same-origin";
+      if (req.headers) {{
+        var auth = req.headers.Authorization || req.headers.authorization;
+        if (typeof auth === "string" && /^Bearer\\s+Bearer\\s+/i.test(auth)) {{
+          var fixed = auth.replace(/^Bearer\\s+Bearer\\s+/i, "Bearer ");
+          req.headers.Authorization = fixed;
+          delete req.headers.authorization;
+        }}
       }}
-      return response.json();
-    }})
-    .then(function (spec) {{
-      spec.servers = [{{ url: serverUrl }}];
-      window.ui = SwaggerUIBundle({{
-        spec: spec,
-        dom_id: "#swagger-ui",
-        layout: "BaseLayout",
-        deepLinking: true,
-        showExtensions: true,
-        showCommonExtensions: true,
-        presets: [
-          SwaggerUIBundle.presets.apis,
-          SwaggerUIBundle.SwaggerUIStandalonePreset
-        ]
-      }});
-    }})
-    .catch(function (error) {{
-      var pre = document.createElement("pre");
-      pre.style.cssText = "color:#b91c1c;white-space:pre-wrap;padding:1rem";
-      pre.textContent =
-        "Failed to load OpenAPI document from " + specUrl + ": " + error;
-      var root = document.getElementById("swagger-ui");
-      root.textContent = "";
-      root.appendChild(pre);
-    }});
+      return req;
+    }}
+  }});
 }})();
 </script>
 </body>
@@ -86,6 +105,7 @@ _DOCS_TEMPLATE = """<!DOCTYPE html>
 """
 
 _BEARER_SCHEME = HTTPBearer(auto_error=False)
+_OAUTH2_SCHEME = OAuth2PasswordBearer(tokenUrl="api/auth/token", auto_error=False)
 
 
 class RegisterRequest(BaseModel):
@@ -150,7 +170,8 @@ class RCARequest(BaseModel):
 
 
 def _get_current_user(
-    credentials: Annotated[Optional[HTTPAuthorizationCredentials], Depends(_BEARER_SCHEME)],
+    bearer_creds: Annotated[Optional[HTTPAuthorizationCredentials], Depends(_BEARER_SCHEME)],
+    oauth2_token: Annotated[Optional[str], Depends(_OAUTH2_SCHEME)],
 ) -> AuthenticatedUser:
     settings = get_settings()
     if not settings.auth_enabled:
@@ -163,14 +184,18 @@ def _get_current_user(
             created_at="",
         )
 
-    if not credentials or not credentials.credentials:
+    raw_token = oauth2_token or (bearer_creds.credentials if bearer_creds else None)
+    if not raw_token or not raw_token.strip():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required. Provide Bearer token from /api/auth/login.",
+            detail="Authentication required. Click Authorize (OAuth2 login or Bearer token).",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    token = credentials.credentials.strip()
+    token = raw_token.strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+
     if settings.api_auth_token and hmac.compare_digest(token, settings.api_auth_token):
         return AuthenticatedUser(
             id=0,
@@ -228,18 +253,52 @@ def register_rag_routes(api: FastAPI) -> FastAPI:
     @api.get("/api/health", tags=["Health"])
     def api_health() -> dict[str, Any]:
         settings = get_settings()
-        svc = get_rag_service()
+        svc = rag_service._SERVICE_INSTANCE
+        chunk_count = len(svc.index.chunks) if svc is not None else 0
         return {
             "status": "ok",
             "auth_enabled": settings.auth_enabled,
-            "rows": len(svc.index.chunks),
-            "chunks": len(svc.index.chunks),
+            "initialized": svc is not None,
+            "rows": chunk_count,
+            "chunks": chunk_count,
             "gemini_configured": settings.has_gemini_key,
             "llm_configured": settings.has_any_llm_key,
             "llm_provider": settings.resolved_llm_provider,
         }
 
     # --- Auth & User Management -----------------------------------------------
+
+    @api.post("/api/auth/token", tags=["Authentication"], include_in_schema=False)
+    async def api_auth_oauth2_token(request: Request) -> dict[str, Any]:
+        """OAuth2 Password flow endpoint backing Swagger UI's Authorize button."""
+        body_bytes = await request.body()
+        content_type = request.headers.get("content-type", "").lower()
+        username = ""
+        password = ""
+
+        if "application/json" in content_type:
+            try:
+                data = json.loads(body_bytes.decode("utf-8") or "{}")
+                username = str(data.get("username", ""))
+                password = str(data.get("password", ""))
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Invalid JSON login payload.") from exc
+        else:
+            parsed = parse_qs(body_bytes.decode("utf-8"))
+            username = (parsed.get("username") or [""])[0]
+            password = (parsed.get("password") or [""])[0]
+
+        auth = get_auth_manager()
+        try:
+            user = auth.authenticate(username, password)
+        except AuthError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=str(exc),
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from exc
+        token = auth.issue_token(user)
+        return {"access_token": token, "token_type": "bearer"}
 
     @api.post("/api/auth/register", tags=["Authentication"])
     def api_auth_register(req: RegisterRequest) -> dict[str, Any]:
@@ -496,7 +555,8 @@ def create_api(title: str, **kwargs: Any) -> FastAPI:
 
     @api.get("/docs", include_in_schema=False)
     async def swagger_ui() -> HTMLResponse:
-        return HTMLResponse(_DOCS_TEMPLATE.format(title=safe_title))
+        spec_json = json.dumps(api.openapi()).replace("</", "<\\/")
+        return HTMLResponse(_DOCS_TEMPLATE.format(title=safe_title, spec_json=spec_json))
 
     @api.get("/redoc", include_in_schema=False)
     async def redoc() -> HTMLResponse:

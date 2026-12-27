@@ -49,12 +49,18 @@ def test_health_status_items_and_docs_endpoints(monkeypatch, tmp_path):
     docs = client.get("/docs")
     assert docs.status_code == 200
     assert "SwaggerUIBundle" in docs.text
+    assert "swagger-ui-standalone-preset.js" in docs.text
+    assert "persistAuthorization: true" in docs.text
+    assert "/api/auth/token" in docs.text
 
     spec = client.get("/openapi.json")
     assert spec.status_code == 200
-    assert "/api/rca" in spec.json()["paths"]
-    assert "/api/auth/login" in spec.json()["paths"]
-    assert "/api/byok/verify" in spec.json()["paths"]
+    spec_json = spec.json()
+    assert "/api/rca" in spec_json["paths"]
+    assert "/api/auth/login" in spec_json["paths"]
+    assert "/api/byok/verify" in spec_json["paths"]
+    assert "OAuth2PasswordBearer" in spec_json["components"]["securitySchemes"]
+    assert "HTTPBearer" in spec_json["components"]["securitySchemes"]
 
 
 def test_ingest_retrieve_and_rca_endpoints(monkeypatch, tmp_path):

@@ -290,3 +290,29 @@ def test_groq_and_openrouter_byok_verify_and_live_agent_execution(monkeypatch, t
     assert "Confirmed RCA via openrouter/free" in o_rca.json()["answer"]
     assert any(item[1].startswith("https://api.groq.com") for item in seen_http)
     assert any(item[1].startswith("https://openrouter.ai") for item in seen_http)
+
+
+def test_swagger_oauth2_token_and_double_bearer_prefix(monkeypatch, tmp_path):
+    client, auth_mgr, _ = _setup_auth_env(monkeypatch, tmp_path)
+    auth_mgr.create_user("swagger_user", "SwaggerPass123!", role="analyst", actor="admin")
+
+    # 1. OAuth2 form-urlencoded endpoint backing Swagger Authorize button
+    bad_tok = client.post(
+        "/api/auth/token",
+        data={"grant_type": "password", "username": "swagger_user", "password": "wrong"},
+    )
+    assert bad_tok.status_code == 401
+
+    tok_resp = client.post(
+        "/api/auth/token",
+        data={"grant_type": "password", "username": "swagger_user", "password": "SwaggerPass123!"},
+    )
+    assert tok_resp.status_code == 200
+    token = tok_resp.json()["access_token"]
+    assert tok_resp.json()["token_type"] == "bearer"
+
+    # 2. Normal Bearer works
+    assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+
+    # 3. Accidental "Bearer Bearer <token>" pasted into Swagger HTTPBearer also works
+    assert client.get("/api/auth/me", headers={"Authorization": f"Bearer Bearer {token}"}).status_code == 200
