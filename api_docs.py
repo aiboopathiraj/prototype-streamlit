@@ -586,6 +586,29 @@ def create_api(title: str, **kwargs: Any) -> FastAPI:
             title=f"{title} - ReDoc",
         )
 
+    # --- TEMPORARY Cloud proxy diagnostics (removed by the follow-up fix commit) ---
+    from fastapi.responses import JSONResponse
+
+    @api.get("/api/_diag/echo", include_in_schema=False)
+    async def diag_echo(request: Request) -> dict[str, Any]:
+        return {
+            "path": request.url.path,
+            "query": dict(request.query_params),
+            "headers": {k: v for k, v in request.headers.items() if k.lower() != "cookie"},
+            "cookies": dict(request.cookies),
+        }
+
+    @api.get("/api/_diag/status/{code}", include_in_schema=False)
+    async def diag_status(code: int, www: int = 0) -> JSONResponse:
+        headers = {"WWW-Authenticate": "Bearer"} if www else {}
+        return JSONResponse({"status": code, "www": bool(www)}, status_code=code, headers=headers)
+
+    @api.get("/api/_diag/cookie", include_in_schema=False)
+    async def diag_cookie() -> JSONResponse:
+        resp = JSONResponse({"ok": True})
+        resp.set_cookie("stx_diag", "hello-cookie", path="/")
+        return resp
+
     return api
 
 
