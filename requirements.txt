@@ -1,15 +1,17 @@
 # Core
-# Streamlit 1.69+ lets `streamlit run` auto-detect the top-level FastAPI app
-# in api.py and serve it with uvicorn in-process. On Streamlit Community Cloud
-# set the app's "Main file" to `api.py`: requirements.txt then serves
-# FastAPI (/api/*, /docs), /healthz and the mounted Streamlit page (plus
-# stx.App's Safari < 18.4 polyfill) on the single public port.
+# Both ASGI topologies work under `streamlit run` on Streamlit 1.60+ via its
+# ASGI auto-discovery (verified on 1.60.0, 1.67.0 and 1.69.0):
+#   * asgi_app.py — Streamlit parent (upstream st.App) with FastAPI mounted at
+#     /api; Swagger UI at /api/docs. Set Community Cloud "Main file" to asgi_app.py.
+#   * api.py      — FastAPI parent with stx.App mounted at /; Swagger UI at /docs.
+#     Set Community Cloud "Main file" to api.py.
+# Both expose /healthz, security headers and the Safari < 18.4 polyfill.
 # Plain `streamlit run app.py` is UI-only (no FastAPI/Swagger). UI-only
 # Community Cloud fallback: set Main file to `app.py`; for Safari < 18.4
-# without stx.App's polyfill pin `streamlit>=1.60,<1.68` instead.
-# Self-hosted/EC2/Docker/local also uses api.py (see requirements-api.txt).
-streamlit>=1.69,<1.70
-streamlit-stx[app]>=1.0.0
+# without the polyfill pin `streamlit>=1.60,<1.68` instead.
+# Self-hosted/EC2/Docker/local can use either wrapper (see requirements-api.txt).
+streamlit>=1.60,<1.70
+streamlit-stx[app]>=1.1.1
 sentence-transformers==2.7.0
 faiss-cpu
 rank-bm25==0.2.2
@@ -23,4 +25,4 @@ langchain-core==0.2.5
 anthropic==0.28.0
 
 # Optional real Kafka support (project runs fine without it, in simulate mode)
-kafka-python==2.0.2
+kafka-python==0.2.2

@@ -1,18 +1,21 @@
-"""FastAPI API beside the showcase, served through ``stx.App``.
+"""FastAPI-parent topology: FastAPI API beside the showcase, served through ``stx.App``.
 
 Mounts the Streamlit page (``app.py``) at ``/`` behind FastAPI, adding
 ``/api/health``, ``/api/items``, Swagger UI (``/docs``), ``/healthz`` and
 ``stx.App``'s security headers + Safari < 18.4 browser-compat polyfill.
 
-Works in two ways:
+The reverse topology lives in ``asgi_app.py``: upstream ``st.App`` owns ``/``
+and FastAPI is mounted at ``/api``, so Swagger UI is at ``/api/docs``.
 
-* **Streamlit Community Cloud (maximum setup):** set the app's Main file to
-  ``api.py`` and install ``requirements.txt`` (Streamlit 1.69+). Community
-  Cloud runs ``streamlit run api.py``; Streamlit 1.69 detects the top-level
-  FastAPI app and serves this ASGI app on its single port, so the Streamlit
-  UI, ``/api/*``, ``/docs`` and ``/healthz`` are all available on the public
-  URL. (If Main file stays ``app.py`` or Streamlit is < 1.69, Community Cloud
-  only runs the plain Streamlit page and none of the FastAPI routes exist.)
+Works in all deployment styles:
+
+* **Streamlit Community Cloud / ``streamlit run`` (Streamlit 1.60+; verified
+  on 1.60.0, 1.67.0 and 1.69.0):** set the app's Main file to ``api.py`` and
+  install ``requirements.txt``. ``streamlit run api.py`` detects the top-level
+  FastAPI app and serves this ASGI app with uvicorn on its single port, so the
+  Streamlit UI, ``/api/*``, ``/docs`` and ``/healthz`` are all available on
+  the public URL. (If Main file stays ``app.py``, ``streamlit run app.py``
+  only serves the plain Streamlit page and none of the FastAPI routes exist.)
 * **Self-hosted (EC2, Docker, local):** run ``python api.py``, ``python
   app.py`` or ``uvicorn api:api --port 8501`` with ``requirements-api.txt``.
 

@@ -1,15 +1,21 @@
-# Self-hosted / EC2 / Docker / local dependencies for api.py (FastAPI +
-# mounted Streamlit). Streamlit Community Cloud installs requirements.txt;
-# set its app "Main file" to `api.py` there (Streamlit 1.69's ASGI discovery
-# serves the same full stack on the single Community Cloud port).
+# Self-hosted / EC2 / Docker / local dependencies for both full-stack wrappers:
+#   * api.py      — FastAPI parent with stx.App mounted at /   (Swagger /docs)
+#   * asgi_app.py — Streamlit parent (st.App) with FastAPI at /api (Swagger /api/docs)
+# Streamlit Community Cloud installs requirements.txt; set its app "Main file"
+# to `asgi_app.py` or `api.py` there (Streamlit 1.60+'s ASGI discovery —
+# verified on 1.60.0, 1.67.0 and 1.69.0 — serves the full stack on the single
+# Community Cloud port).
 #
 # Run the combined FastAPI + Streamlit server with:
 #   pip install -r requirements-api.txt
-#   PORT=8501 python api.py       # or: python app.py
+#   PORT=8501 python api.py            # FastAPI parent, Swagger /docs
+#   PORT=8501 python asgi_app.py       # Streamlit parent, Swagger /api/docs
+#   PORT=8501 python app.py            # alias for python api.py
 # or:
 #   uvicorn api:api --host 0.0.0.0 --port 8501
+#   uvicorn asgi_app:app --host 0.0.0.0 --port 8501
 -r requirements.txt
 
 # Explicit FastAPI dependency (also in requirements.txt via [app]); uvicorn
 # comes with Streamlit.
-streamlit-stx[app]>=1.0.0
+streamlit-stx[app]>=1.1.1

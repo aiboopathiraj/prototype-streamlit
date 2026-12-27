@@ -4,14 +4,28 @@ Run as a plain Streamlit script (UI only, no FastAPI/Swagger)::
 
     streamlit run app.py
 
-To serve the same page with FastAPI (``/api/*``, Swagger UI at ``/docs``,
-``/healthz``), use ``api.py``::
+To serve the same page with FastAPI, use either ASGI topology::
 
-    streamlit run api.py   # Streamlit 1.69+ ASGI discovery; Community Cloud Main file = api.py
-    python app.py          # or: python api.py / uvicorn api:api (self-hosted)
+    streamlit run asgi_app.py  # reverse: Streamlit st.App owns `/`, FastAPI mounted at `/api`
+                              #   Swagger at `/api/docs` (Streamlit 1.60+ ASGI discovery)
+    streamlit run api.py      # FastAPI owns `/`, stx.App mounts the page at `/`;
+                              #   Swagger at `/docs` (Streamlit 1.60+ ASGI discovery)
+    python asgi_app.py        # self-contained reverse launcher (same /api/docs endpoints)
+    python api.py             # self-contained FastAPI-parent launcher (same /docs endpoints)
+    uvicorn asgi_app:app --port 8501   # reverse topology via uvicorn
+    uvicorn api:api --port 8501        # FastAPI-parent topology via uvicorn
 
-Those launch :mod:`api`, which mounts this file through ``stx.App`` and injects
-the Safari < 18.4 browser-compat polyfill.
+``app.py`` remains the plain Streamlit page script: ``streamlit run app.py``
+is UI-only on every supported version (set it as Community Cloud's Main file
+only for the UI-only fallback). The two full-stack wrappers add ``/healthz``,
+security headers and the Safari < 18.4 browser-compat polyfill:
+
+* ``api.py`` wraps this file in ``stx.App`` and mounts it on FastAPI.
+* ``asgi_app.py`` uses upstream ``st.App`` with ``stx.standard_routes()`` /
+  ``stx.standard_middleware()`` and mounts FastAPI at ``/api`` (the only form
+  ``streamlit run``'s ASGI discovery recognises without a top-level
+  ``FastAPI`` assignment). ASGI discovery is verified on Streamlit 1.60.0,
+  1.67.0 and 1.69.0.
 
 ``app.py`` is both the page script and a launcher, so all ``st.*`` / ``stx.*``
 calls live in :func:`main` and run only when a Streamlit script-run context
