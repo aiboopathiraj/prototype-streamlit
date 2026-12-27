@@ -296,10 +296,58 @@ def render_auth_gate() -> Optional[AuthenticatedUser]:
     settings = get_settings()
     no_users_yet = auth.user_count() == 0
 
-    _, center, _ = st.columns([1, 2, 1])
-    with center:
-        st.title("Agentic Log RCA · Sign In")
-        st.caption("Role-based access control & personal Gemini BYOK workspace")
+    about_col, login_col = st.columns((1, 3), gap="large")
+
+    with about_col:
+        stx.card(
+            "About Agentic Log RCA",
+            subtitle="Real-Time Streaming Root-Cause Analysis",
+            body=(
+                "Turns high-volume application logs into compact semantic windows, "
+                "runs pre-filtered hybrid Vector + BM25 search, and loops through an "
+                "iterative LangGraph reflection agent to pinpoint deployment regressions."
+            ),
+            items=[
+                {"label": "Pipeline", "value": "Stream -> Window -> Hybrid -> LangGraph"},
+                {"label": "LLM / BYOK", "value": "Gemini · Groq · OpenRouter"},
+                {"label": "Security", "value": "RBAC (Viewer / Analyst / Admin)"},
+                {"label": "API Docs", "value": "FastAPI + Swagger UI (/docs)"},
+            ],
+            footer="Supabase Dark · Single-Port Streamlit + FastAPI",
+            badge="Production Ready",
+            badge_variant="success",
+            icon="sparkles",
+            key="auth_about_card",
+        )
+
+    with login_col:
+        st.title("Agentic Log RCA · Workspace Sign In")
+        st.caption("Authenticate to investigate incidents, search log windows, or plug in your personal BYOK key.")
+
+        stx.bento_grid(
+            [
+                {
+                    "title": "Iterative Agent",
+                    "value": "LangGraph",
+                    "description": "Self-correcting retrieval + clue tracing",
+                    "tag": "Agentic RAG",
+                    "accent": "success",
+                },
+                {
+                    "title": "Hybrid Search",
+                    "value": "Vector + BM25",
+                    "description": "Pre-filtered RRF ranking",
+                    "accent": "primary",
+                },
+                {
+                    "title": "Multi-Provider BYOK",
+                    "value": "3 Providers",
+                    "description": "Gemini, Groq & OpenRouter",
+                    "accent": "accent",
+                },
+            ],
+            key="auth_hero_bento",
+        )
 
         if no_users_yet:
             stx.alert(
@@ -317,8 +365,8 @@ def render_auth_gate() -> Optional[AuthenticatedUser]:
         if not no_users_yet:
             with tabs[0]:
                 with st.form("login_form", clear_on_submit=False):
-                    u_in = st.text_input("Username", key="login_username")
-                    p_in = st.text_input("Password", type="password", key="login_password")
+                    u_in = st.text_input("Username", placeholder="Enter username", key="login_username")
+                    p_in = st.text_input("Password", type="password", placeholder="Enter password", key="login_password")
                     submitted = st.form_submit_button("Sign In", type="primary", use_container_width=True)
                     if submitted:
                         try:
@@ -333,8 +381,8 @@ def render_auth_gate() -> Optional[AuthenticatedUser]:
             signup_tab = tabs[0] if no_users_yet else tabs[1]
             with signup_tab:
                 with st.form("signup_form", clear_on_submit=False):
-                    su_user = st.text_input("Username (min 3 chars)", key="signup_username")
-                    su_email = st.text_input("Email (optional)", key="signup_email")
+                    su_user = st.text_input("Username (min 3 chars)", placeholder="e.g. alice", key="signup_username")
+                    su_email = st.text_input("Email (optional)", placeholder="alice@company.com", key="signup_email")
                     su_pw1 = st.text_input("Password (min 8 chars)", type="password", key="signup_pw1")
                     su_pw2 = st.text_input("Confirm Password", type="password", key="signup_pw2")
                     submit_btn = "Create Admin & Enter" if no_users_yet else f"Create Account ({settings.auth_default_signup_role})"

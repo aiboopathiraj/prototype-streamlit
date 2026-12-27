@@ -106,7 +106,7 @@ def _mock_streamlit_ui(monkeypatch):
     monkeypatch.setattr(
         st,
         "columns",
-        lambda spec: [_NullCtx() for _ in (range(spec) if isinstance(spec, int) else spec)],
+        lambda spec, **kw: [_NullCtx() for _ in (range(spec) if isinstance(spec, int) else spec)],
     )
     monkeypatch.setattr(st, "expander", lambda *a, **kw: _NullCtx())
     monkeypatch.setattr(st, "form", lambda *a, **kw: _NullCtx())
@@ -200,9 +200,11 @@ def test_auth_gate_and_role_based_multipage_navigation(monkeypatch, tmp_path):
 
     app_mod = sys.modules["app"]
 
-    # 1. Unauthenticated user stops at login screen (navigation not called)
+    # 1. Unauthenticated user stops at split About + Login screen (navigation not called)
     app_mod.main()
     assert ran_pages == []
+    assert any(c[0] == "card" and c[2].get("key") == "auth_about_card" for c in calls)
+    assert any(c[0] == "bento_grid" and c[2].get("key") == "auth_hero_bento" for c in calls)
 
     # 2. Viewer sees 3 pages (no admin page)
     fake_state["auth_username"] = "viewer1"
