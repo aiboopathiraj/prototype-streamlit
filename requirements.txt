@@ -1,0 +1,15 @@
+# Core
+sentence-transformers==2.7.0
+faiss-cpu==1.8.0
+rank-bm25==0.2.2
+numpy==1.26.4
+
+# Agent orchestration
+langgraph==0.1.5
+langchain-core==0.2.5
+
+# LLM client (Anthropic). Swap for openai if you prefer.
+anthropic==0.28.0
+
+# Optional real Kafka support (project runs fine without it, in simulate mode)
+kafka-python==2.0.2
