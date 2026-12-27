@@ -101,7 +101,12 @@ Copy [`.env.example`](.env.example) to `.env`:
 
 ```bash
 curl -s http://127.0.0.1:8501/api/health
+# Authenticate and call /api/rca (use X-Auth-Token on Streamlit Community Cloud /~/+/ to avoid edge proxy Authorization interception):
+TOKEN=$(curl -s -X POST http://127.0.0.1:8501/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"admin","password":"YOUR_PASSWORD"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['access_token'])")
 curl -s -X POST http://127.0.0.1:8501/api/rca \
+  -H "X-Auth-Token: $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"question": "Why are payment failures increasing after the latest deployment?"}'
 ```

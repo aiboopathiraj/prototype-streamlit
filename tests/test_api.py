@@ -52,6 +52,7 @@ def test_health_status_items_and_docs_endpoints(monkeypatch, tmp_path):
     assert "swagger-ui-standalone-preset.js" in docs.text
     assert "persistAuthorization: true" in docs.text
     assert "/api/auth/token" in docs.text
+    assert "X-Auth-Token" in docs.text
 
     spec = client.get("/openapi.json")
     assert spec.status_code == 200
@@ -61,6 +62,7 @@ def test_health_status_items_and_docs_endpoints(monkeypatch, tmp_path):
     assert "/api/byok/verify" in spec_json["paths"]
     assert "OAuth2PasswordBearer" in spec_json["components"]["securitySchemes"]
     assert "HTTPBearer" in spec_json["components"]["securitySchemes"]
+    assert "APIKeyHeader" in spec_json["components"]["securitySchemes"]
 
 
 def test_ingest_retrieve_and_rca_endpoints(monkeypatch, tmp_path):

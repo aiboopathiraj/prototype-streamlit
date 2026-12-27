@@ -316,3 +316,23 @@ def test_swagger_oauth2_token_and_double_bearer_prefix(monkeypatch, tmp_path):
 
     # 3. Accidental "Bearer Bearer <token>" pasted into Swagger HTTPBearer also works
     assert client.get("/api/auth/me", headers={"Authorization": f"Bearer Bearer {token}"}).status_code == 200
+
+    # 4. Proxy-safe X-Auth-Token works (bypasses Streamlit Community Cloud Authorization proxy interception)
+    me_resp = client.get("/api/auth/me", headers={"X-Auth-Token": token})
+    assert me_resp.status_code == 200
+    assert me_resp.json()["user"]["username"] == "swagger_user"
+
+
+def test_signing_secret_persists_across_auth_manager_restarts(monkeypatch, tmp_path):
+    monkeypatch.setenv("AUTH_ENABLED", "true")
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "persist.db"))
+    monkeypatch.delenv("AUTH_SECRET_KEY", raising=False)
+
+    mgr1 = AuthManager(settings=get_settings())
+    user = mgr1.create_user("worker_user", "WorkerPass123!", role="analyst", actor="system")
+    tok = mgr1.issue_token(user)
+
+    # Simulate a second worker / container restart reading the same SQLite DB without AUTH_SECRET_KEY env
+    mgr2 = AuthManager(settings=get_settings())
+    verified = mgr2.verify_token(tok)
+    assert verified.username == "worker_user"

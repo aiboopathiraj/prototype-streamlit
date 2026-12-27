@@ -18,7 +18,12 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, sta
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_redoc_html
 from fastapi.responses import HTMLResponse
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer, OAuth2PasswordBearer
+from fastapi.security import (
+    APIKeyHeader,
+    HTTPAuthorizationCredentials,
+    HTTPBearer,
+    OAuth2PasswordBearer,
+)
 from pydantic import BaseModel, Field
 
 import rag_service
@@ -56,6 +61,9 @@ _DOCS_TEMPLATE = """<!DOCTYPE html>
   // "/docs" -> "", "/~/+/docs" (Streamlit Community Cloud) -> "/~/+".
   var base = window.location.pathname.replace(/\\/docs\\/?$/, "/");
   var prefix = base === "/" ? "" : base.replace(/\\/$/, "");
+  var isCloudProxy =
+    window.location.hostname.endsWith(".streamlit.app") ||
+    window.location.pathname.indexOf("/~/+/") === 0;
   var spec = {spec_json};
   spec.servers = [{{ url: prefix || "/" }}];
 
@@ -87,11 +95,22 @@ _DOCS_TEMPLATE = """<!DOCTYPE html>
     ],
     requestInterceptor: function (req) {{
       req.credentials = "same-origin";
-      if (req.headers) {{
-        var auth = req.headers.Authorization || req.headers.authorization;
-        if (typeof auth === "string" && /^Bearer\\s+Bearer\\s+/i.test(auth)) {{
-          var fixed = auth.replace(/^Bearer\\s+Bearer\\s+/i, "Bearer ");
-          req.headers.Authorization = fixed;
+      if (!req.headers) {{
+        return req;
+      }}
+      var auth = req.headers.Authorization || req.headers.authorization;
+      if (typeof auth === "string") {{
+        if (/^Bearer\\s+Bearer\\s+/i.test(auth)) {{
+          auth = auth.replace(/^Bearer\\s+Bearer\\s+/i, "Bearer ");
+        }}
+        var rawToken = auth.replace(/^Bearer\\s+/i, "").trim();
+        if (isCloudProxy && rawToken && /^Bearer\\s+/i.test(auth)) {{
+          // Streamlit Community Cloud's edge proxy rejects custom JWTs in Authorization: Bearer with HTTP 500
+          req.headers["X-Auth-Token"] = rawToken;
+          delete req.headers.Authorization;
+          delete req.headers.authorization;
+        }} else {{
+          req.headers.Authorization = auth;
           delete req.headers.authorization;
         }}
       }}
@@ -104,6 +123,7 @@ _DOCS_TEMPLATE = """<!DOCTYPE html>
 </html>
 """
 
+_X_AUTH_TOKEN_SCHEME = APIKeyHeader(name="X-Auth-Token", auto_error=False)
 _BEARER_SCHEME = HTTPBearer(auto_error=False)
 _OAUTH2_SCHEME = OAuth2PasswordBearer(tokenUrl="api/auth/token", auto_error=False)
 
@@ -170,6 +190,7 @@ class RCARequest(BaseModel):
 
 
 def _get_current_user(
+    x_auth_token: Annotated[Optional[str], Depends(_X_AUTH_TOKEN_SCHEME)],
     bearer_creds: Annotated[Optional[HTTPAuthorizationCredentials], Depends(_BEARER_SCHEME)],
     oauth2_token: Annotated[Optional[str], Depends(_OAUTH2_SCHEME)],
 ) -> AuthenticatedUser:
@@ -184,11 +205,11 @@ def _get_current_user(
             created_at="",
         )
 
-    raw_token = oauth2_token or (bearer_creds.credentials if bearer_creds else None)
+    raw_token = x_auth_token or oauth2_token or (bearer_creds.credentials if bearer_creds else None)
     if not raw_token or not raw_token.strip():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required. Click Authorize (OAuth2 login or Bearer token).",
+            detail="Authentication required. Provide X-Auth-Token, Bearer token, or click Authorize.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 

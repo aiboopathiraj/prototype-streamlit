@@ -154,7 +154,32 @@ class AuthManager:
                     )
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS app_meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    )
+                    """
+                )
                 conn.commit()
+        self._signing_secret = self._resolve_signing_secret()
+
+    def _resolve_signing_secret(self) -> str:
+        if getattr(self.settings, "auth_secret_explicit", False):
+            return self.settings.auth_secret_key
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value FROM app_meta WHERE key = 'signing_secret'").fetchone()
+            if row and row["value"]:
+                return str(row["value"])
+            generated = secrets.token_urlsafe(32)
+            conn.execute(
+                "INSERT OR IGNORE INTO app_meta (key, value) VALUES ('signing_secret', ?)",
+                (generated,),
+            )
+            conn.commit()
+            stored = conn.execute("SELECT value FROM app_meta WHERE key = 'signing_secret'").fetchone()
+            return str(stored["value"]) if stored else generated
 
     def _bootstrap_admin(self) -> None:
         if not self.settings.auth_admin_password:
@@ -326,7 +351,7 @@ class AuthManager:
         header_b64 = _b64u_encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
         payload_b64 = _b64u_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
         signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
-        sig = hmac.new(self.settings.auth_secret_key.encode("utf-8"), signing_input, hashlib.sha256).digest()
+        sig = hmac.new(self._signing_secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
         return f"{header_b64}.{payload_b64}.{_b64u_encode(sig)}"
 
     def verify_token(self, token: str) -> AuthenticatedUser:
@@ -335,7 +360,7 @@ class AuthManager:
             raise AuthError("Malformed bearer token.")
         header_b64, payload_b64, sig_b64 = parts
         signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
-        expected_sig = hmac.new(self.settings.auth_secret_key.encode("utf-8"), signing_input, hashlib.sha256).digest()
+        expected_sig = hmac.new(self._signing_secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
         try:
             provided_sig = _b64u_decode(sig_b64)
         except Exception as exc:

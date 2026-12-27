@@ -111,6 +111,7 @@ class Settings:
     auth_enabled: bool = True
     auth_db_path: str = "auth.db"
     auth_secret_key: str = _EPHEMERAL_AUTH_SECRET
+    auth_secret_explicit: bool = False
     auth_token_ttl_minutes: int = 720
     auth_allow_signup: bool = True
     auth_default_signup_role: str = "analyst"
@@ -228,7 +229,8 @@ def get_settings() -> Settings:
     openrouter_key = _secret_lookup("OPENROUTER_API_KEY")
     kafka_bootstrap = _secret_lookup("KAFKA_BOOTSTRAP")
     auth_token = _secret_lookup("API_AUTH_TOKEN")
-    auth_secret = _secret_lookup("AUTH_SECRET_KEY") or _EPHEMERAL_AUTH_SECRET
+    raw_auth_secret = _secret_lookup("AUTH_SECRET_KEY")
+    auth_secret = raw_auth_secret or _EPHEMERAL_AUTH_SECRET
     admin_password = _secret_lookup("AUTH_ADMIN_PASSWORD")
     signup_role = _read_str("AUTH_DEFAULT_SIGNUP_ROLE", "analyst").lower()
     if signup_role not in {"viewer", "analyst"}:
@@ -261,6 +263,7 @@ def get_settings() -> Settings:
         auth_enabled=_read_bool("AUTH_ENABLED", True),
         auth_db_path=_read_str("AUTH_DB_PATH", "auth.db"),
         auth_secret_key=auth_secret,
+        auth_secret_explicit=bool(raw_auth_secret),
         auth_token_ttl_minutes=_read_int("AUTH_TOKEN_TTL_MINUTES", 720, minimum=5),
         auth_allow_signup=_read_bool("AUTH_ALLOW_SIGNUP", True),
         auth_default_signup_role=signup_role,

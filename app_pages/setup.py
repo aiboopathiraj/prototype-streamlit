@@ -131,13 +131,13 @@ def render_page() -> None:
     with c2:
         stx.card(
             "2. Authenticated FastAPI + Multi-Provider BYOK",
-            subtitle="JWT Bearer Auth + RBAC + X-LLM-* headers",
+            subtitle="JWT Auth (X-Auth-Token on Cloud / Bearer locally) + RBAC + X-LLM-*",
             body=(
-                "Pass your Bearer token from `/api/auth/login` and optionally pass "
-                "`X-LLM-Provider` (`gemini` | `groq` | `openrouter`), `X-LLM-Model`, and `X-LLM-Api-Key`."
+                "Pass your token via `X-Auth-Token` (recommended on Streamlit Community Cloud `/~/+/` "
+                "where the Cloud edge proxy intercepts `Authorization: Bearer`) or `Authorization: Bearer <token>` locally."
             ),
             items=[
-                "POST /api/auth/login — obtain Bearer token",
+                "POST /api/auth/login — obtain session JWT token",
                 "POST /api/byok/verify — live test Gemini / Groq / OpenRouter key",
                 "POST /api/rca — Agentic RCA (analyst/admin)",
                 "GET  /api/auth/users — user & audit management (admin)",
@@ -149,8 +149,9 @@ def render_page() -> None:
         )
         token = st.session_state.get("auth_token") or "<obtain-via-POST-/api/auth/login>"
         st.code(
+            f'# On Streamlit Community Cloud use X-Auth-Token (avoids proxy Authorization 500):\n'
             f'curl -s -X POST http://127.0.0.1:8501/api/rca \\\n'
-            f'  -H "Authorization: Bearer {token}" \\\n'
+            f'  -H "X-Auth-Token: {token}" \\\n'
             f'  -H "X-LLM-Provider: groq" \\\n'
             f'  -H "X-LLM-Api-Key: YOUR_GROQ_OR_OPENROUTER_KEY" \\\n'
             f'  -H "Content-Type: application/json" \\\n'
