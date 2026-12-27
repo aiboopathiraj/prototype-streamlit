@@ -2,7 +2,7 @@
 config.py
 =========
 Centralized environment configuration for local `.env`, OS env vars,
-and Streamlit Community Cloud `st.secrets`.
+and Streamlit Community Cloud `st.secrets`. Supports Gemini, Groq, and OpenRouter.
 """
 
 from __future__ import annotations
@@ -102,6 +102,12 @@ class Settings:
     port: int
     cors_allow_origins: str
     api_auth_token: Optional[str]
+    groq_api_key: Optional[str] = None
+    groq_model: str = "llama-3.1-8b-instant"
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    openrouter_api_key: Optional[str] = None
+    openrouter_model: str = "openrouter/free"
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
     auth_enabled: bool = True
     auth_db_path: str = "auth.db"
     auth_secret_key: str = _EPHEMERAL_AUTH_SECRET
@@ -116,13 +122,46 @@ class Settings:
         return bool(self.gemini_api_key)
 
     @property
+    def has_groq_key(self) -> bool:
+        return bool(self.groq_api_key)
+
+    @property
+    def has_openrouter_key(self) -> bool:
+        return bool(self.openrouter_api_key)
+
+    @property
+    def has_any_llm_key(self) -> bool:
+        return self.resolved_llm_provider != "stub"
+
+    @property
     def resolved_llm_provider(self) -> str:
         mode = self.llm_provider.lower()
         if mode in {"stub", "offline"}:
             return "stub"
         if mode == "gemini":
             return "gemini" if self.has_gemini_key else "stub"
-        return "gemini" if self.has_gemini_key else "stub"
+        if mode == "groq":
+            return "groq" if self.has_groq_key else "stub"
+        if mode == "openrouter":
+            return "openrouter" if self.has_openrouter_key else "stub"
+        if self.has_gemini_key:
+            return "gemini"
+        if self.has_groq_key:
+            return "groq"
+        if self.has_openrouter_key:
+            return "openrouter"
+        return "stub"
+
+    @property
+    def active_llm_model(self) -> str:
+        provider = self.resolved_llm_provider
+        if provider == "gemini":
+            return self.gemini_model
+        if provider == "groq":
+            return self.groq_model
+        if provider == "openrouter":
+            return self.openrouter_model
+        return "deterministic-offline"
 
     @property
     def resolved_embedding_provider(self) -> str:
@@ -133,27 +172,60 @@ class Settings:
             return "local"
         if mode == "gemini":
             return "gemini" if self.has_gemini_key else "hashing"
-        return "gemini" if self.has_gemini_key else "local"
+        if self.resolved_llm_provider == "gemini" and self.has_gemini_key:
+            return "gemini"
+        return "hashing"
 
     @property
     def cors_origins_list(self) -> list[str]:
         origins = [o.strip() for o in self.cors_allow_origins.split(",") if o.strip()]
         return origins or ["*"]
 
-    def with_gemini_key(self, api_key: str) -> "Settings":
-        """Return a derived Settings bound to a user's BYOK Gemini key."""
+    def with_byok(
+        self,
+        provider: str,
+        api_key: str,
+        model: Optional[str] = None,
+    ) -> "Settings":
+        """Return derived Settings bound to a user's BYOK provider, key, and optional model."""
+        clean_provider = provider.strip().lower()
+        clean_key = api_key.strip()
+        clean_model = model.strip() if model and model.strip() else None
+
+        if clean_provider == "groq":
+            return replace(
+                self,
+                groq_api_key=clean_key,
+                groq_model=clean_model or self.groq_model,
+                llm_provider="groq",
+                embedding_provider="hashing",
+            )
+        if clean_provider == "openrouter":
+            return replace(
+                self,
+                openrouter_api_key=clean_key,
+                openrouter_model=clean_model or self.openrouter_model,
+                llm_provider="openrouter",
+                embedding_provider="hashing",
+            )
         return replace(
             self,
-            gemini_api_key=api_key.strip(),
+            gemini_api_key=clean_key,
+            gemini_model=clean_model or self.gemini_model,
             llm_provider="gemini",
             embedding_provider="gemini",
         )
+
+    def with_gemini_key(self, api_key: str) -> "Settings":
+        return self.with_byok("gemini", api_key)
 
 
 def get_settings() -> Settings:
     """Load and return fresh Settings."""
     _load_dotenv_file()
     api_key = _secret_lookup("GEMINI_API_KEY") or _secret_lookup("GOOGLE_API_KEY")
+    groq_key = _secret_lookup("GROQ_API_KEY")
+    openrouter_key = _secret_lookup("OPENROUTER_API_KEY")
     kafka_bootstrap = _secret_lookup("KAFKA_BOOTSTRAP")
     auth_token = _secret_lookup("API_AUTH_TOKEN")
     auth_secret = _secret_lookup("AUTH_SECRET_KEY") or _EPHEMERAL_AUTH_SECRET
@@ -180,6 +252,12 @@ def get_settings() -> Settings:
         port=_read_int("PORT", 8501, minimum=1),
         cors_allow_origins=_read_str("CORS_ALLOW_ORIGINS", "*"),
         api_auth_token=auth_token,
+        groq_api_key=groq_key,
+        groq_model=_read_str("GROQ_MODEL", "llama-3.1-8b-instant"),
+        groq_base_url=_read_str("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
+        openrouter_api_key=openrouter_key,
+        openrouter_model=_read_str("OPENROUTER_MODEL", "openrouter/free"),
+        openrouter_base_url=_read_str("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
         auth_enabled=_read_bool("AUTH_ENABLED", True),
         auth_db_path=_read_str("AUTH_DB_PATH", "auth.db"),
         auth_secret_key=auth_secret,

@@ -365,51 +365,172 @@ class AuthManager:
         )
 
 
+SUPPORTED_BYOK_PROVIDERS = ("gemini", "groq", "openrouter")
+DEFAULT_PROVIDER_MODELS = {
+    "gemini": "gemini-2.5-flash",
+    "groq": "llama-3.1-8b-instant",
+    "openrouter": "openrouter/free",
+}
+
+
+def verify_provider_api_key(
+    provider: str,
+    api_key: str,
+    model_name: Optional[str] = None,
+    embedding_model: Optional[str] = None,
+    embedding_dim: Optional[int] = None,
+) -> dict[str, Any]:
+    """Perform a live verification call against Gemini, Groq, or OpenRouter."""
+    clean_provider = (provider or "gemini").strip().lower()
+    cleaned = (api_key or "").strip()
+    if clean_provider not in SUPPORTED_BYOK_PROVIDERS:
+        return {
+            "valid": False,
+            "provider": clean_provider,
+            "error": f"Unsupported BYOK provider '{clean_provider}'. Choose gemini, groq, or openrouter.",
+        }
+    if not cleaned:
+        return {"valid": False, "provider": clean_provider, "error": "API key cannot be empty."}
+
+    cfg = get_settings()
+
+    if clean_provider == "gemini":
+        llm_m = model_name or cfg.gemini_model
+        emb_m = embedding_model or cfg.gemini_embedding_model
+        dim = embedding_dim or cfg.gemini_embedding_dim
+        try:
+            from google import genai
+            from google.genai import types
+
+            client = genai.Client(api_key=cleaned)
+            model_info = client.models.get(model=llm_m)
+            resolved_model = getattr(model_info, "name", llm_m)
+
+            emb_warning: Optional[str] = None
+            vec_len = dim
+            try:
+                emb_resp = client.models.embed_content(
+                    model=emb_m,
+                    contents=["ok"],
+                    config=types.EmbedContentConfig(output_dimensionality=dim),
+                )
+                vec_len = len(emb_resp.embeddings[0].values) if emb_resp.embeddings else dim
+            except Exception as emb_exc:
+                emb_warning = f"Embedding endpoint rate-limited/unavailable ({emb_exc.__class__.__name__}); using local hashing vectors while Gemini LLM runs live."
+
+            return {
+                "valid": True,
+                "provider": "gemini",
+                "llm_model": resolved_model,
+                "embedding_model": emb_m if emb_warning is None else "hashing",
+                "embedding_dim": vec_len,
+                "warning": emb_warning,
+                "detail": f"Verified live against Google Gemini ({resolved_model}).",
+            }
+        except Exception as exc:
+            return {
+                "valid": False,
+                "provider": "gemini",
+                "llm_model": llm_m,
+                "embedding_model": emb_m,
+                "error": f"{exc.__class__.__name__}: {exc}",
+            }
+
+    if clean_provider == "groq":
+        llm_m = model_name or cfg.groq_model
+        base = cfg.groq_base_url.rstrip("/")
+        try:
+            import httpx
+
+            resp = httpx.get(
+                f"{base}/models",
+                headers={"Authorization": f"Bearer {cleaned}"},
+                timeout=10.0,
+            )
+            if resp.status_code >= 400:
+                return {
+                    "valid": False,
+                    "provider": "groq",
+                    "llm_model": llm_m,
+                    "error": f"HTTP {resp.status_code}: {resp.text[:240]}",
+                }
+            models = [m.get("id") for m in resp.json().get("data", []) if isinstance(m, dict)]
+            warning = None
+            if models and llm_m not in models:
+                warning = f"Key valid, but '{llm_m}' not listed in /models; verify model ID."
+            return {
+                "valid": True,
+                "provider": "groq",
+                "llm_model": llm_m,
+                "embedding_model": "hashing",
+                "embedding_dim": cfg.gemini_embedding_dim,
+                "warning": warning,
+                "detail": f"Verified live against Groq ({llm_m}; {len(models)} models accessible).",
+            }
+        except Exception as exc:
+            return {
+                "valid": False,
+                "provider": "groq",
+                "llm_model": llm_m,
+                "error": f"{exc.__class__.__name__}: {exc}",
+            }
+
+    # OpenRouter
+    llm_m = model_name or cfg.openrouter_model
+    base = cfg.openrouter_base_url.rstrip("/")
+    try:
+        import httpx
+
+        resp = httpx.get(
+            f"{base}/key",
+            headers={"Authorization": f"Bearer {cleaned}"},
+            timeout=10.0,
+        )
+        if resp.status_code == 404:
+            resp = httpx.get(
+                f"{base}/auth/key",
+                headers={"Authorization": f"Bearer {cleaned}"},
+                timeout=10.0,
+            )
+        if resp.status_code >= 400:
+            return {
+                "valid": False,
+                "provider": "openrouter",
+                "llm_model": llm_m,
+                "error": f"HTTP {resp.status_code}: {resp.text[:240]}",
+            }
+        return {
+            "valid": True,
+            "provider": "openrouter",
+            "llm_model": llm_m,
+            "embedding_model": "hashing",
+            "embedding_dim": cfg.gemini_embedding_dim,
+            "warning": None,
+            "detail": f"Verified live against OpenRouter ({llm_m}).",
+        }
+    except Exception as exc:
+        return {
+            "valid": False,
+            "provider": "openrouter",
+            "llm_model": llm_m,
+            "error": f"{exc.__class__.__name__}: {exc}",
+        }
+
+
 def verify_gemini_api_key(
     api_key: str,
     model_name: Optional[str] = None,
     embedding_model: Optional[str] = None,
     embedding_dim: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Perform a live verification call against Google Gemini using the user's BYOK key."""
-    cleaned = api_key.strip()
-    if not cleaned:
-        return {"valid": False, "error": "API key cannot be empty."}
-
-    cfg = get_settings()
-    llm_m = model_name or cfg.gemini_model
-    emb_m = embedding_model or cfg.gemini_embedding_model
-    dim = embedding_dim or cfg.gemini_embedding_dim
-
-    try:
-        from google import genai
-        from google.genai import types
-
-        client = genai.Client(api_key=cleaned)
-        # 1. Verify embedding endpoint works (cheap single-string call)
-        emb_resp = client.models.embed_content(
-            model=emb_m,
-            contents=["byok-verification"],
-            config=types.EmbedContentConfig(output_dimensionality=dim),
-        )
-        vec_len = len(emb_resp.embeddings[0].values) if emb_resp.embeddings else 0
-        # 2. Verify LLM model metadata access (zero generation tokens consumed)
-        model_info = client.models.get(model=llm_m)
-        resolved_model = getattr(model_info, "name", llm_m)
-        return {
-            "valid": True,
-            "llm_model": resolved_model,
-            "embedding_model": emb_m,
-            "embedding_dim": vec_len,
-            "detail": f"Verified live against Google Gemini ({resolved_model}, {vec_len}d embeddings).",
-        }
-    except Exception as exc:
-        return {
-            "valid": False,
-            "llm_model": llm_m,
-            "embedding_model": emb_m,
-            "error": f"{exc.__class__.__name__}: {exc}",
-        }
+    """Backward-compatible helper for Gemini key verification."""
+    return verify_provider_api_key(
+        "gemini",
+        api_key,
+        model_name=model_name,
+        embedding_model=embedding_model,
+        embedding_dim=embedding_dim,
+    )
 
 
 _AUTH_LOCK = threading.Lock()

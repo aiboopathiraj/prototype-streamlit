@@ -59,16 +59,18 @@ class RCAState(TypedDict, total=False):
     answer: str
 
 
-class _GeminiLLM:
-    """Thin wrapper over `google-genai` with structured JSON support and 429 retry."""
+class _AgentLLM:
+    """Multi-provider LLM wrapper supporting Google Gemini, Groq, and OpenRouter."""
 
     def __init__(self, settings: Settings):
         self.settings = settings
         self.provider = settings.resolved_llm_provider
-        self.model = settings.gemini_model
+        self.model = settings.active_llm_model
         self.degraded_reason: Optional[str] = None
         self._client = None
         self._types = None
+        self._api_key: Optional[str] = None
+        self._base_url: Optional[str] = None
 
         if self.provider == "gemini" and settings.gemini_api_key:
             try:
@@ -80,18 +82,97 @@ class _GeminiLLM:
             except Exception as exc:
                 self.provider = "stub"
                 self.degraded_reason = f"Gemini client init failed ({exc.__class__.__name__}: {exc})"
-        elif settings.llm_provider.lower() == "gemini" and not settings.has_gemini_key:
-            self.degraded_reason = "LLM_PROVIDER=gemini requested, but GEMINI_API_KEY is not set."
-        elif not settings.has_gemini_key:
-            self.degraded_reason = "No GEMINI_API_KEY configured; running deterministic offline agent mode."
+        elif self.provider == "groq" and settings.groq_api_key:
+            self._api_key = settings.groq_api_key
+            self._base_url = settings.groq_base_url.rstrip("/")
+        elif self.provider == "openrouter" and settings.openrouter_api_key:
+            self._api_key = settings.openrouter_api_key
+            self._base_url = settings.openrouter_base_url.rstrip("/")
+        elif settings.llm_provider.lower() in {"gemini", "groq", "openrouter"}:
+            self.degraded_reason = (
+                f"LLM_PROVIDER={settings.llm_provider} requested, but its API key is not set."
+            )
+        elif not settings.has_any_llm_key:
+            self.degraded_reason = (
+                "No LLM API key configured; running deterministic offline mode "
+                "(add Gemini, Groq, or OpenRouter key via BYOK or .env)."
+            )
 
     @property
     def is_live(self) -> bool:
-        return self._client is not None and self.provider == "gemini"
+        if self.provider == "gemini":
+            return self._client is not None
+        if self.provider in {"groq", "openrouter"}:
+            return bool(self._api_key and self._base_url)
+        return False
+
+    def _generate_openai_compat(self, prompt: str, system: str, json_mode: bool) -> Optional[str]:
+        import httpx
+
+        messages: List[dict[str, str]] = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        if self.provider == "openrouter":
+            headers["HTTP-Referer"] = "https://github.com/aiboopathiraj/prototype-streamlit"
+            headers["X-Title"] = "Agentic Log RCA"
+
+        use_json_format = json_mode
+        delay = 0.75
+        for attempt in range(3):
+            payload: Dict[str, Any] = {
+                "model": self.model,
+                "messages": messages,
+                "temperature": 0.1 if json_mode else 0.2,
+                "max_tokens": 900,
+            }
+            if use_json_format:
+                payload["response_format"] = {"type": "json_object"}
+
+            try:
+                resp = httpx.post(
+                    f"{self._base_url}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                    timeout=30.0,
+                )
+                if resp.status_code == 400 and use_json_format:
+                    # Some OpenRouter free models reject explicit response_format; retry plain JSON prompt
+                    use_json_format = False
+                    continue
+                if resp.status_code in {429, 502, 503} and attempt < 2:
+                    time.sleep(delay)
+                    delay *= 2
+                    continue
+                if resp.status_code >= 400:
+                    self.degraded_reason = f"{self.provider} API HTTP {resp.status_code}: {resp.text[:240]}"
+                    return None
+                data = resp.json()
+                choices = data.get("choices") or []
+                if choices:
+                    content = (choices[0].get("message") or {}).get("content")
+                    if content:
+                        return str(content).strip()
+                return None
+            except Exception as exc:  # pragma: no cover - runtime API error guard
+                if attempt < 2:
+                    time.sleep(delay)
+                    delay *= 2
+                    continue
+                self.degraded_reason = f"{self.provider} API error ({exc.__class__.__name__}: {exc})"
+                return None
+        return None
 
     def generate_text(self, prompt: str, system: str = "", json_mode: bool = False) -> Optional[str]:
         if not self.is_live:
             return None
+        if self.provider in {"groq", "openrouter"}:
+            return self._generate_openai_compat(prompt, system, json_mode)
 
         delay = 0.75
         for attempt in range(3):
@@ -115,14 +196,20 @@ class _GeminiLLM:
                     return text.strip()
                 return None
             except Exception as exc:  # pragma: no cover - runtime API error guard
-                msg = str(exc).lower()
-                if attempt < 2 and ("429" in msg or "quota" in msg or "rate" in msg or "503" in msg):
-                    time.sleep(delay)
+                msg = str(exc)
+                low = msg.lower()
+                if attempt < 2 and ("429" in low or "quota" in low or "rate" in low or "503" in low):
+                    retry_match = re.search(r"retry in ([0-9.]+)s", msg, re.I)
+                    wait_s = float(retry_match.group(1)) + 0.5 if retry_match else delay
+                    time.sleep(min(max(wait_s, delay), 10.0))
                     delay *= 2
                     continue
                 self.degraded_reason = f"Gemini API fallback triggered ({exc.__class__.__name__}: {exc})"
                 return None
         return None
+
+
+_GeminiLLM = _AgentLLM
 
 
 def _parse_json_object(raw: Optional[str]) -> Optional[dict[str, Any]]:
@@ -180,7 +267,7 @@ def _mine_error_clues(chunks: List[LogChunk], limit: int = 4) -> List[str]:
 # Graph Nodes
 # ---------------------------------------------------------------------------
 
-def plan_investigation(state: RCAState, index: HybridLogIndex, llm: _GeminiLLM) -> RCAState:
+def plan_investigation(state: RCAState, index: HybridLogIndex, llm: _AgentLLM) -> RCAState:
     t0 = time.perf_counter()
     question = state["question"]
     available_services = index.services()
@@ -256,7 +343,7 @@ def plan_investigation(state: RCAState, index: HybridLogIndex, llm: _GeminiLLM) 
         "recent_scored": [],
         "completed_actions": [],
         "agent_steps": steps,
-        "llm_provider": "gemini" if llm.is_live else "stub",
+        "llm_provider": llm.provider if llm.is_live else "stub",
         "llm_model": llm.model if llm.is_live else "deterministic-offline",
         "degraded_reason": llm.degraded_reason,
     }
@@ -385,7 +472,7 @@ def execute_retrieval(state: RCAState, index: HybridLogIndex) -> RCAState:
     }
 
 
-def evaluate_evidence(state: RCAState, index: HybridLogIndex, llm: _GeminiLLM) -> RCAState:
+def evaluate_evidence(state: RCAState, index: HybridLogIndex, llm: _AgentLLM) -> RCAState:
     t0 = time.perf_counter()
     iteration = int(state.get("iteration", 0))
     max_iterations = int(state.get("max_iterations", 3))
@@ -511,7 +598,7 @@ def _deterministic_answer(state: RCAState) -> str:
         else f"Deploy versions observed: {', '.join(r_vers)}"
     )
     return (
-        "[Deterministic Offline Synthesis — set GEMINI_API_KEY in `.env` or Streamlit Secrets for live Gemini synthesis]\n\n"
+        "[Deterministic Offline Synthesis — set GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY (or use BYOK in the sidebar) for live LLM synthesis]\n\n"
         f"**Summary ({corr.get('scope_service', 'all-services')}):** Error rate moved from "
         f"{b_rate:.1%} ({corr.get('baseline_errors', 0)}/{corr.get('baseline_events', 0)} events) in baseline "
         f"to {r_rate:.1%} ({corr.get('recent_errors', 0)}/{corr.get('recent_events', 0)} events) post-split "
@@ -521,7 +608,7 @@ def _deterministic_answer(state: RCAState) -> str:
     )
 
 
-def synthesize_answer(state: RCAState, llm: _GeminiLLM) -> RCAState:
+def synthesize_answer(state: RCAState, llm: _AgentLLM) -> RCAState:
     t0 = time.perf_counter()
 
     def _fmt(chunks: List[LogChunk], limit: int = 5) -> str:
@@ -559,7 +646,7 @@ def synthesize_answer(state: RCAState, llm: _GeminiLLM) -> RCAState:
             "iteration": int(state.get("iteration", 0)),
             "node": "synthesize_answer",
             "action": "answer",
-            "detail": f"Generated RCA answer using {'Gemini ' + llm.model if llm.is_live else 'deterministic offline synthesizer'}.",
+            "detail": f"Generated RCA answer using {llm.provider + ' ' + llm.model if llm.is_live else 'deterministic offline synthesizer'}.",
             "elapsed_ms": elapsed_ms,
         }
     )
@@ -568,7 +655,7 @@ def synthesize_answer(state: RCAState, llm: _GeminiLLM) -> RCAState:
         **state,
         "answer": answer_text,
         "agent_steps": steps,
-        "llm_provider": "gemini" if llm.is_live else "stub",
+        "llm_provider": llm.provider if llm.is_live else "stub",
         "llm_model": llm.model if llm.is_live else "deterministic-offline",
         "degraded_reason": llm.degraded_reason or state.get("degraded_reason"),
     }
@@ -580,7 +667,7 @@ def synthesize_answer(state: RCAState, llm: _GeminiLLM) -> RCAState:
 
 def build_rca_graph(index: HybridLogIndex, settings: Optional[Settings] = None):
     cfg = settings or getattr(index, "settings", None) or get_settings()
-    llm = _GeminiLLM(cfg)
+    llm = _AgentLLM(cfg)
 
     graph = StateGraph(RCAState)
     graph.add_node("plan_investigation", lambda s: plan_investigation(s, index, llm))

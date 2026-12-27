@@ -15,7 +15,7 @@ import stx
 from rag_service import get_rag_service
 from ui_shared import (
     PROMPT_PRESETS,
-    active_byok_key,
+    active_byok_config,
     current_user,
     ensure_defaults,
     format_short_dt,
@@ -47,8 +47,8 @@ def render_page() -> None:
         st.warning("Sign in required.")
         return
 
-    byok = active_byok_key()
-    status = get_rag_service().status(api_key=byok)
+    byok_key, byok_prov, byok_model = active_byok_config()
+    status = get_rag_service().status(api_key=byok_key, provider=byok_prov, model=byok_model)
     metrics = status.get("global_metrics", {})
 
     st.title("Agentic Log RCA Assistant")
@@ -57,19 +57,32 @@ def render_page() -> None:
         "The LangGraph agent compares pre- and post-deploy windows and cites matching log chunks."
     )
 
-    if status["byok_active"] and not status.get("degraded_reason"):
+    if status["byok_active"] and status["llm_configured"]:
         stx.alert(
-            f"BYOK Gemini Active ({status['llm_model']})",
-            description="Queries and semantic embeddings are running on your verified personal Gemini API key.",
+            f"BYOK {status['llm_provider'].upper()} Active ({status['llm_model']})",
+            description=(
+                f"LangGraph agent running live on your verified {status['llm_provider']} key "
+                f"(embeddings: {status['embedding_provider']})."
+            ),
             variant="info",
             key="inv_env_alert",
         )
-    elif not (status["gemini_configured"] and not status.get("degraded_reason")):
+    elif status["llm_configured"]:
+        stx.alert(
+            f"Server {status['llm_provider'].upper()} Active ({status['llm_model']})",
+            description=(
+                f"LangGraph agent running on server {status['llm_provider']} key "
+                f"(embeddings: {status['embedding_provider']})."
+            ),
+            variant="info",
+            key="inv_env_alert",
+        )
+    else:
         stx.alert(
             "Running in Offline Demo Mode",
             description=(
                 status.get("degraded_reason")
-                or "Enter your personal Gemini API key in the sidebar (BYOK Gemini Key) or configure server Secrets."
+                or "Add a Gemini, Groq, or OpenRouter API key in the sidebar (BYOK API Key) or configure server Secrets."
             ),
             variant="info",
             key="inv_env_alert",

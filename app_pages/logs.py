@@ -16,7 +16,7 @@ from auth import get_auth_manager
 from rag_service import get_rag_service
 from ui_shared import (
     SAMPLE_LOGS,
-    active_byok_key,
+    active_byok_config,
     current_user,
     ensure_defaults,
     flash_message,
@@ -65,11 +65,14 @@ def _cb_run_search(_value: bool = True) -> None:
     svc = get_rag_service()
     service_filter = st.session_state.get("logs_search_svc_st") or st.session_state["rca_search_service"]
     st.session_state["rca_search_service"] = service_filter
+    byok_key, byok_prov, byok_model = active_byok_config()
     hits = svc.retrieve(
         query=str(st.session_state["rca_search_query"]).strip() or "error",
         top_k=int(st.session_state["rca_top_k"]),
         service=None if service_filter == "all" else service_filter,
-        api_key=active_byok_key(),
+        api_key=byok_key,
+        provider=byok_prov,
+        model=byok_model,
     )
     st.session_state["rca_search_results"] = hits
     flash_message(f"Hybrid search returned {len(hits)} chunks")
@@ -106,13 +109,16 @@ def _ingest_text(raw_text: str) -> None:
         st.session_state["rca_ingest_error"] = "Please paste log lines or upload a log file first."
         return
     try:
+        byok_key, byok_prov, byok_model = active_byok_config()
         out = svc.ingest_logs(
             raw_text=raw_text,
             default_service=str(st.session_state["rca_custom_service"] or "custom-service"),
             default_version=str(st.session_state["rca_custom_version"] or "v1.0.0"),
             strategy=str(st.session_state["rca_strategy"]),
             bucket_seconds=int(st.session_state["rca_bucket_seconds"]),
-            api_key=active_byok_key(),
+            api_key=byok_key,
+            provider=byok_prov,
+            model=byok_model,
         )
     except Exception as exc:
         st.session_state["rca_ingest_error"] = f"Could not parse logs: {exc}"
@@ -205,7 +211,8 @@ def render_page() -> None:
         return
 
     svc = get_rag_service()
-    status = svc.status(api_key=active_byok_key())
+    byok_key, byok_prov, byok_model = active_byok_config()
+    status = svc.status(api_key=byok_key, provider=byok_prov, model=byok_model)
 
     st.title("Log Stream & Hybrid Explorer")
     st.caption(

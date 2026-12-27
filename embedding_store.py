@@ -107,7 +107,7 @@ class _GeminiEmbedder:
         api_key: str,
         model_name: str = "gemini-embedding-001",
         dim: int = 384,
-        batch_size: int = 48,
+        batch_size: int = 10,
         fallback_dim: Optional[int] = None,
     ):
         from google import genai
@@ -141,9 +141,12 @@ class _GeminiEmbedder:
                 return _l2_normalize(np.array(rows, dtype="float32"))
             except Exception as exc:  # pragma: no cover - network/API error path
                 last_exc = exc
-                msg = str(exc).lower()
-                if attempt < 2 and ("429" in msg or "quota" in msg or "rate" in msg or "503" in msg):
-                    time.sleep(delay)
+                msg = str(exc)
+                low = msg.lower()
+                if attempt < 2 and ("429" in low or "quota" in low or "rate" in low or "503" in low):
+                    retry_match = re.search(r"retry in ([0-9.]+)s|retryDelay['\"]?:\s*['\"]([0-9.]+)s", msg, re.I)
+                    parsed_wait = float(retry_match.group(1) or retry_match.group(2)) if retry_match else delay
+                    time.sleep(min(max(parsed_wait + 0.5, delay), 10.0))
                     delay *= 2
                     continue
                 raise
@@ -341,8 +344,9 @@ class HybridLogIndex:
         if not fresh:
             return 0
 
-        texts = [c.as_text() for c in fresh]
-        vectors = self._embed(texts)
+        bm25_texts = [c.as_text() for c in fresh]
+        embed_texts = [c.as_embedding_text() for c in fresh]
+        vectors = self._embed(embed_texts)
 
         if self.faiss_index is not None:
             self.faiss_index.add(vectors)
@@ -354,7 +358,7 @@ class HybridLogIndex:
             self._start_times.append(_parse_iso(chunk.start_time))
             self._end_times.append(_parse_iso(chunk.end_time))
 
-        self.bm25.add_documents(texts)
+        self.bm25.add_documents(bm25_texts)
 
         if getattr(self.embedder, "last_error", None):
             self.degraded_reason = self.embedder.last_error

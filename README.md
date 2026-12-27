@@ -17,10 +17,9 @@ Streamlit-STX UI + FastAPI (/api/rca, /docs) ◀── LangGraph Agentic Reflect
    - **`evaluate_evidence`**: reflection/grader node with conditional edges (`add_conditional_edges`) that automatically triggers `broaden_scope` (when scoped searches find zero errors), `follow_error_clues` (follows correlated cross-service `trace_id`s and mined exception signatures), or `refine_query` up to `MAX_AGENT_ITERATIONS`.
    - **`synthesize_answer`**: cites exact chunk IDs, deploy shifts (`v2.3.1` -> `v2.4.0`), and exact error-rate deltas.
 
-2. **Free-Tier Google Gemini Integration (`config.py`, `embedding_store.py`, `rca_agent.py`)**
-   - Uses the official `google-genai` SDK with `gemini-2.5-flash` (LLM planning, reflection, synthesis) and `gemini-embedding-001` (384-d Matryoshka embeddings with batching, query caching, and `429` exponential backoff).
-   - No heavy PyTorch / `sentence-transformers` download is required on Streamlit Community Cloud.
-   - Runs cleanly in deterministic offline mode when `GEMINI_API_KEY` is unset (hashing vectors + deterministic evidence synthesis).
+2. **Multi-Provider Free-Tier Support (Gemini, Groq, OpenRouter) + Live BYOK**
+   - Supports **Google Gemini** (`gemini-2.5-flash` + `gemini-embedding-001` via compact deduplicated `as_embedding_text()` chunks to stay comfortably below the 30k TPM Free Tier cap), **Groq** (`llama-3.1-8b-instant`), and **OpenRouter** (`openrouter/free`).
+   - Users can enter their own key per session in the UI (`BYOK API Key`) or pass `X-LLM-Provider`, `X-LLM-Model`, and `X-LLM-Api-Key` headers to FastAPI.
 
 3. **Deploy-Safe Windowing & Incremental Indexing (`stream_processor.py`, `embedding_store.py`, `retriever.py`)**
    - Splits tumbling and session windows on `deploy_version` boundaries so baseline and post-deploy logs never cross-contaminate.

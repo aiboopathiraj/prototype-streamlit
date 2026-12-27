@@ -4,9 +4,7 @@ rag_service.py
 Thread-safe singleton service shared between the Streamlit UI (`app.py`),
 CLI (`main.py`), and FastAPI routes (`api_docs.py` / `api.py` / `asgi_app.py`).
 
-Supports per-user / per-request BYOK (`api_key`) so each authenticated user's
-own Gemini API key powers both embeddings (`gemini-embedding-001`) and the
-LangGraph reflection agent (`gemini-2.5-flash`) without vector-space mismatch.
+Supports multi-provider BYOK (`gemini`, `groq`, `openrouter`) per session/request.
 """
 
 from __future__ import annotations
@@ -56,24 +54,33 @@ class RAGService:
     def _resolve_runtime(
         self,
         api_key: Optional[str] = None,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> Tuple[HybridLogIndex, Settings, str]:
-        """Resolve `(index, settings, key_source)` for server key, BYOK, or offline mode."""
+        """Resolve `(index, settings, key_source)` for server keys, BYOK, or offline mode."""
         cleaned = api_key.strip() if api_key else ""
         if cleaned:
-            key_fp = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
-            effective = self.settings.with_gemini_key(cleaned)
+            target_provider = (provider or "gemini").strip().lower()
+            effective = self.settings.with_byok(target_provider, cleaned, model=model)
+            emb_mode = effective.resolved_embedding_provider
+            cache_material = f"{target_provider}:{emb_mode}:{cleaned}"
+            key_fp = hashlib.sha256(cache_material.encode("utf-8")).hexdigest()[:16]
+
             cached = self._byok_indexes.get(key_fp)
             if cached is not None:
                 rev, idx = cached
                 if rev != self._revision:
-                    if len(idx.chunks) > len(self.index.chunks) or any(
-                        c.chunk_id not in idx._chunk_ids for c in self.index.chunks[:1]
+                    if len(idx.chunks) > len(self.index.chunks) or (
+                        self.index.chunks and self.index.chunks[0].chunk_id not in idx._chunk_ids
                     ):
                         idx = HybridLogIndex(settings=effective)
                     idx.add_chunks(self.index.chunks)
                     self._byok_indexes[key_fp] = (self._revision, idx)
                 self._byok_indexes.move_to_end(key_fp)
                 return idx, effective, "byok"
+
+            if emb_mode == "hashing" and self.index.embedding_provider == "hashing":
+                return self.index, effective, "byok"
 
             byok_idx = HybridLogIndex(settings=effective)
             byok_idx.add_chunks(self.index.chunks)
@@ -82,16 +89,17 @@ class RAGService:
                 self._byok_indexes.popitem(last=False)
             return byok_idx, effective, "byok"
 
-        # Refresh settings dynamically if server .env / st.secrets got populated
-        if not self.settings.has_gemini_key:
+        # Refresh settings dynamically if server .env / st.secrets got updated
+        if not self.settings.has_any_llm_key:
             fresh = get_settings()
-            if fresh.has_gemini_key:
+            if fresh.has_any_llm_key:
                 self.settings = fresh
-                rebuilt = HybridLogIndex(settings=self.settings)
-                rebuilt.add_chunks(self.index.chunks)
-                self.index = rebuilt
+                if fresh.resolved_embedding_provider != self.index.embedding_provider:
+                    rebuilt = HybridLogIndex(settings=self.settings)
+                    rebuilt.add_chunks(self.index.chunks)
+                    self.index = rebuilt
 
-        source = "server" if self.settings.has_gemini_key else "none"
+        source = "server" if self.settings.has_any_llm_key else "none"
         return self.index, self.settings, source
 
     def rebuild_simulated_stream(
@@ -136,6 +144,8 @@ class RAGService:
         strategy: Optional[str] = None,
         bucket_seconds: Optional[int] = None,
         api_key: Optional[str] = None,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> dict[str, Any]:
         """Parse and incrementally add custom JSONL/JSON/plain logs to the active index."""
         events = parse_log_lines(
@@ -144,7 +154,11 @@ class RAGService:
             default_version=default_version,
         )
         if not events:
-            return {"ingested_events": 0, "added_chunks": 0, "status": self.status(api_key=api_key)}
+            return {
+                "ingested_events": 0,
+                "added_chunks": 0,
+                "status": self.status(api_key=api_key, provider=provider, model=model),
+            }
 
         with self._lock:
             strat = strategy or self.strategy
@@ -157,12 +171,12 @@ class RAGService:
             if transitions:
                 self.split_time = transitions[-1]["split_time"]
             if api_key:
-                self._resolve_runtime(api_key=api_key)
+                self._resolve_runtime(api_key=api_key, provider=provider, model=model)
             return {
                 "ingested_events": len(events),
                 "candidate_chunks": len(chunks),
                 "added_chunks": added,
-                "status": self.status(api_key=api_key),
+                "status": self.status(api_key=api_key, provider=provider, model=model),
             }
 
     def list_chunks(
@@ -195,9 +209,15 @@ class RAGService:
         until: Optional[str] = None,
         deploy_version: Optional[str] = None,
         api_key: Optional[str] = None,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> List[dict[str, Any]]:
         with self._lock:
-            idx, _cfg, _source = self._resolve_runtime(api_key=api_key)
+            idx, _cfg, _source = self._resolve_runtime(
+                api_key=api_key,
+                provider=provider,
+                model=model,
+            )
             hits = hybrid_retrieve_with_scores(
                 idx,
                 query=query,
@@ -216,10 +236,16 @@ class RAGService:
         max_iterations: Optional[int] = None,
         top_k: Optional[int] = None,
         api_key: Optional[str] = None,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         with self._lock:
-            idx, cfg, key_source = self._resolve_runtime(api_key=api_key)
+            idx, cfg, key_source = self._resolve_runtime(
+                api_key=api_key,
+                provider=provider,
+                model=model,
+            )
             target_split = split_time if split_time is not None else self.split_time
             result = run_rca(
                 idx,
@@ -254,13 +280,23 @@ class RAGService:
             "embedding_provider": idx.embedding_provider,
             "key_source": key_source,
             "byok_active": key_source == "byok",
-            "degraded_reason": result.get("degraded_reason") or idx.degraded_reason,
+            "degraded_reason": result.get("degraded_reason"),
+            "embedding_degraded_reason": idx.degraded_reason,
             "elapsed_ms": elapsed_ms,
         }
 
-    def status(self, api_key: Optional[str] = None) -> dict[str, Any]:
+    def status(
+        self,
+        api_key: Optional[str] = None,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> dict[str, Any]:
         with self._lock:
-            idx, cfg, key_source = self._resolve_runtime(api_key=api_key)
+            idx, cfg, key_source = self._resolve_runtime(
+                api_key=api_key,
+                provider=provider,
+                model=model,
+            )
             idx_summary = idx.summary()
             global_metrics = compute_window_metrics(
                 idx.chunks,
@@ -269,6 +305,12 @@ class RAGService:
             )
             chunk_count = idx_summary["total_chunks"]
             compression = round(self.raw_events_count / chunk_count, 2) if chunk_count else 0.0
+            llm_prov = cfg.resolved_llm_provider
+            emb_model = (
+                cfg.gemini_embedding_model
+                if idx.embedding_provider == "gemini"
+                else "hashing"
+            )
             return {
                 "status": "ok",
                 "source_mode": self.source_mode,
@@ -278,13 +320,17 @@ class RAGService:
                 "compression_ratio": compression,
                 "split_time": self.split_time,
                 "gemini_configured": cfg.has_gemini_key,
+                "llm_configured": cfg.has_any_llm_key,
                 "key_source": key_source,
                 "byok_active": key_source == "byok",
-                "llm_provider": cfg.resolved_llm_provider,
-                "llm_model": cfg.gemini_model if cfg.has_gemini_key else "deterministic-offline",
-                "embedding_model": cfg.gemini_embedding_model if cfg.has_gemini_key else "hashing",
+                "llm_provider": llm_prov,
+                "llm_model": cfg.active_llm_model,
+                "embedding_model": emb_model,
+                "embedding_degraded_reason": idx_summary.get("degraded_reason"),
                 "global_metrics": global_metrics,
                 **idx_summary,
+                # Do not mask live LLM status with embedding fallback warnings
+                "degraded_reason": None if llm_prov != "stub" else idx_summary.get("degraded_reason"),
             }
 
 

@@ -45,7 +45,7 @@ class LogChunk:
         return round(self.error_count / len(self.events), 4) if self.events else 0.0
 
     def as_text(self) -> str:
-        """Flattened text representation fed to the embedding + BM25 index."""
+        """Flattened full text representation for BM25 and LLM citation prompts."""
         lines = [
             f"[{e.timestamp}] {e.level} {e.service} trace={e.trace_id[:8]}: {e.message}"
             for e in self.events
@@ -56,6 +56,30 @@ class LogChunk:
             f"EventCount={len(self.events)} ErrorCount={self.error_count}"
         )
         return header + "\n" + "\n".join(lines)
+
+    def as_embedding_text(self, max_chars: int = 700) -> str:
+        """Compact deduplicated summary for embedding APIs (keeps free-tier TPM low)."""
+        header = (
+            f"Service={self.service} Version={self.deploy_version} "
+            f"Events={len(self.events)} Errors={self.error_count}"
+        )
+        counts: Counter[tuple[str, str, str]] = Counter(
+            (e.level, e.service, e.message) for e in self.events
+        )
+        priority = {"CRITICAL": 0, "FATAL": 0, "ERROR": 1, "WARN": 2, "INFO": 3}
+        ordered = sorted(
+            counts.items(),
+            key=lambda item: (priority.get(item[0][0], 4), -item[1]),
+        )
+        lines = [header]
+        used = len(header)
+        for (level, service, message), cnt in ordered:
+            entry = f"{cnt}x {level} {service}: {message}"
+            if used + len(entry) + 1 > max_chars:
+                break
+            lines.append(entry)
+            used += len(entry) + 1
+        return "\n".join(lines)
 
     def to_dict(self, include_events: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {

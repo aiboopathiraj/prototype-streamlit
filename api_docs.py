@@ -20,10 +20,11 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from auth import (
+    SUPPORTED_BYOK_PROVIDERS,
     AuthenticatedUser,
     AuthError,
     get_auth_manager,
-    verify_gemini_api_key,
+    verify_provider_api_key,
 )
 from config import get_settings
 from rag_service import get_rag_service
@@ -111,7 +112,9 @@ class AdminUpdateUserRequest(BaseModel):
 
 
 class BYOKVerifyRequest(BaseModel):
+    provider: str = Field(default="gemini", pattern="^(gemini|groq|openrouter)$")
     api_key: Optional[str] = None
+    model: Optional[str] = None
 
 
 class SimulateStreamRequest(BaseModel):
@@ -200,6 +203,25 @@ def _require_permission(permission: str):
     return _dep
 
 
+def _resolve_byok_headers(
+    x_llm_provider: Annotated[Optional[str], Header(alias="X-LLM-Provider")] = None,
+    x_llm_model: Annotated[Optional[str], Header(alias="X-LLM-Model")] = None,
+    x_llm_api_key: Annotated[Optional[str], Header(alias="X-LLM-Api-Key")] = None,
+    x_gemini_api_key: Annotated[Optional[str], Header(alias="X-Gemini-Api-Key")] = None,
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    api_key = (x_llm_api_key or x_gemini_api_key or "").strip() or None
+    if not api_key:
+        return None, None, None
+    provider = (x_llm_provider or ("gemini" if x_gemini_api_key else "gemini")).strip().lower()
+    if provider not in SUPPORTED_BYOK_PROVIDERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid X-LLM-Provider '{provider}'. Use one of: {', '.join(SUPPORTED_BYOK_PROVIDERS)}.",
+        )
+    model = x_llm_model.strip() if x_llm_model and x_llm_model.strip() else None
+    return api_key, provider, model
+
+
 def register_rag_routes(api: FastAPI) -> FastAPI:
     """Attach auth, RBAC, BYOK, and Agentic RAG endpoints onto `api`."""
 
@@ -213,6 +235,8 @@ def register_rag_routes(api: FastAPI) -> FastAPI:
             "rows": len(svc.index.chunks),
             "chunks": len(svc.index.chunks),
             "gemini_configured": settings.has_gemini_key,
+            "llm_configured": settings.has_any_llm_key,
+            "llm_provider": settings.resolved_llm_provider,
         }
 
     # --- Auth & User Management -----------------------------------------------
@@ -300,13 +324,21 @@ def register_rag_routes(api: FastAPI) -> FastAPI:
     def api_byok_verify(
         user: Annotated[AuthenticatedUser, Depends(_require_permission("byok:use"))],
         req: Optional[BYOKVerifyRequest] = None,
-        x_gemini_api_key: Annotated[Optional[str], Header(alias="X-Gemini-Api-Key")] = None,
+        byok: Annotated[tuple[Optional[str], Optional[str], Optional[str]], Depends(_resolve_byok_headers)] = (
+            None,
+            None,
+            None,
+        ),
     ) -> dict[str, Any]:
-        candidate = (x_gemini_api_key or (req.api_key if req else None) or "").strip()
-        res = verify_gemini_api_key(candidate)
+        hdr_key, hdr_provider, hdr_model = byok
+        candidate_key = (hdr_key or (req.api_key if req else None) or "").strip()
+        provider = hdr_provider or (req.provider if req else "gemini")
+        model = hdr_model or (req.model if req else None)
+
+        res = verify_provider_api_key(provider, candidate_key, model_name=model)
         if not res["valid"]:
-            raise HTTPException(status_code=400, detail=res.get("error", "Invalid Gemini API key."))
-        get_auth_manager().log_audit(user.username, "byok:verify", "Verified personal Gemini key")
+            raise HTTPException(status_code=400, detail=res.get("error", "Invalid API key."))
+        get_auth_manager().log_audit(user.username, "byok:verify", f"Verified {provider} key")
         return res
 
     # --- Protected RAG & Telemetry Endpoints ----------------------------------
@@ -314,9 +346,14 @@ def register_rag_routes(api: FastAPI) -> FastAPI:
     @api.get("/api/status", tags=["Telemetry"])
     def api_status(
         _user: Annotated[AuthenticatedUser, Depends(_require_permission("logs:read"))],
-        x_gemini_api_key: Annotated[Optional[str], Header(alias="X-Gemini-Api-Key")] = None,
+        byok: Annotated[tuple[Optional[str], Optional[str], Optional[str]], Depends(_resolve_byok_headers)] = (
+            None,
+            None,
+            None,
+        ),
     ) -> dict[str, Any]:
-        return get_rag_service().status(api_key=x_gemini_api_key)
+        api_key, provider, model = byok
+        return get_rag_service().status(api_key=api_key, provider=provider, model=model)
 
     @api.get("/api/items", tags=["Chunks"])
     def api_items(
@@ -364,9 +401,14 @@ def register_rag_routes(api: FastAPI) -> FastAPI:
     def api_ingest_logs(
         req: IngestLogsRequest,
         user: Annotated[AuthenticatedUser, Depends(_require_permission("logs:ingest"))],
-        x_gemini_api_key: Annotated[Optional[str], Header(alias="X-Gemini-Api-Key")] = None,
+        byok: Annotated[tuple[Optional[str], Optional[str], Optional[str]], Depends(_resolve_byok_headers)] = (
+            None,
+            None,
+            None,
+        ),
     ) -> dict[str, Any]:
-        if x_gemini_api_key and not user.can("byok:use"):
+        api_key, provider, model = byok
+        if api_key and not user.can("byok:use"):
             raise HTTPException(status_code=403, detail="Role cannot use BYOK keys.")
         try:
             res = get_rag_service().ingest_logs(
@@ -375,7 +417,9 @@ def register_rag_routes(api: FastAPI) -> FastAPI:
                 default_version=req.default_version,
                 strategy=req.strategy,
                 bucket_seconds=req.bucket_seconds,
-                api_key=x_gemini_api_key,
+                api_key=api_key,
+                provider=provider,
+                model=model,
             )
             get_auth_manager().log_audit(user.username, "logs:ingest", f"events={res['ingested_events']}")
             return res
@@ -386,9 +430,14 @@ def register_rag_routes(api: FastAPI) -> FastAPI:
     def api_retrieve(
         req: RetrieveRequest,
         user: Annotated[AuthenticatedUser, Depends(_require_permission("rag:search"))],
-        x_gemini_api_key: Annotated[Optional[str], Header(alias="X-Gemini-Api-Key")] = None,
+        byok: Annotated[tuple[Optional[str], Optional[str], Optional[str]], Depends(_resolve_byok_headers)] = (
+            None,
+            None,
+            None,
+        ),
     ) -> dict[str, Any]:
-        api_key = x_gemini_api_key if (x_gemini_api_key and user.can("byok:use")) else None
+        raw_key, raw_provider, raw_model = byok
+        allowed = bool(raw_key and user.can("byok:use"))
         hits = get_rag_service().retrieve(
             query=req.query,
             top_k=req.top_k,
@@ -396,27 +445,36 @@ def register_rag_routes(api: FastAPI) -> FastAPI:
             since=req.since,
             until=req.until,
             deploy_version=req.deploy_version,
-            api_key=api_key,
+            api_key=raw_key if allowed else None,
+            provider=raw_provider if allowed else None,
+            model=raw_model if allowed else None,
         )
-        return {"query": req.query, "count": len(hits), "byok_active": bool(api_key), "results": hits}
+        return {"query": req.query, "count": len(hits), "byok_active": allowed, "results": hits}
 
     @api.post("/api/rca", tags=["Agentic RCA"])
     def api_rca(
         req: RCARequest,
         user: Annotated[AuthenticatedUser, Depends(_require_permission("rag:investigate"))],
-        x_gemini_api_key: Annotated[Optional[str], Header(alias="X-Gemini-Api-Key")] = None,
+        byok: Annotated[tuple[Optional[str], Optional[str], Optional[str]], Depends(_resolve_byok_headers)] = (
+            None,
+            None,
+            None,
+        ),
     ) -> dict[str, Any]:
+        api_key, provider, model = byok
         get_auth_manager().log_audit(
             user.username,
             "rag:investigate",
-            f"byok={bool(x_gemini_api_key)} question={req.question[:60]}",
+            f"byok={bool(api_key)} provider={provider or 'server'} question={req.question[:60]}",
         )
         return get_rag_service().investigate(
             question=req.question,
             split_time=req.split_time,
             max_iterations=req.max_iterations,
             top_k=req.top_k,
-            api_key=x_gemini_api_key,
+            api_key=api_key,
+            provider=provider,
+            model=model,
         )
 
     return api
