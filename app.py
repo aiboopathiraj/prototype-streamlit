@@ -1,46 +1,59 @@
-"""Gallery of every bundled streamlit-stx component (all 44 kinds).
+"""Gallery of every bundled streamlit-stx component (all 44 kinds), served
+with FastAPI mounted beside it inside Streamlit's ASGI ``st.App``.
 
-Run as a plain Streamlit script (UI only, no FastAPI/Swagger)::
+``app.py`` is both the reverse-topology ASGI entrypoint (Streamlit parent,
+FastAPI mounted at ``/``) and the page script rendered at ``/``. It uses
+upstream ``st.App`` (not ``stx.App``) because Streamlit's ``streamlit run``
+ASGI discovery recognises ``st.App(...)``; ``stx.standard_routes()`` and
+``stx.standard_middleware()`` add ``/healthz``, security headers and the
+Safari < 18.4 browser-compat polyfill::
 
-    streamlit run app.py
+    streamlit run app.py      # Streamlit parent: Swagger UI at /docs
+    python app.py             # self-contained launcher (same URLs)
+    uvicorn app:app --port 8501
 
-To serve the same page with FastAPI, use either ASGI topology::
+Then try::
 
-    streamlit run asgi_app.py  # reverse: Streamlit st.App owns `/`, FastAPI mounted at `/api`
-                              #   Swagger at `/api/docs` (Streamlit 1.60+ ASGI discovery)
-    streamlit run api.py      # FastAPI owns `/`, stx.App mounts the page at `/`;
-                              #   Swagger at `/docs` (Streamlit 1.60+ ASGI discovery)
-    python asgi_app.py        # self-contained reverse launcher (same /api/docs endpoints)
-    python api.py             # self-contained FastAPI-parent launcher (same /docs endpoints)
-    uvicorn asgi_app:app --port 8501   # reverse topology via uvicorn
-    uvicorn api:api --port 8501        # FastAPI-parent topology via uvicorn
+    curl -s http://localhost:8501/api/health    # FastAPI route
+    curl -s http://localhost:8501/api/items     # FastAPI route
+    curl -i http://localhost:8501/healthz       # stx health JSON + headers
+    # open http://localhost:8501/ for the showcase page
+    # open http://localhost:8501/docs for Swagger UI
 
-``app.py`` remains the plain Streamlit page script: ``streamlit run app.py``
-is UI-only on every supported version (set it as Community Cloud's Main file
-only for the UI-only fallback). The two full-stack wrappers add ``/healthz``,
-security headers and the Safari < 18.4 browser-compat polyfill:
+The FastAPI app is attached with ``streamlit_app.mount("/", api)``. Streamlit
+keeps ``/``, ``/healthz``, its internals and static assets; FastAPI serves its
+own routes beside it (``/api/health``, ``/api/items``, ``/docs``,
+``/openapi.json``). The other topology in ``api.py`` uses the matching
+``api.mount("/", streamlit_app)`` call and exposes the same URLs::
 
-* ``api.py`` wraps this file in ``stx.App`` and mounts it on FastAPI.
-* ``asgi_app.py`` uses upstream ``st.App`` with ``stx.standard_routes()`` /
-  ``stx.standard_middleware()`` and mounts FastAPI at ``/api`` (the only form
-  ``streamlit run``'s ASGI discovery recognises without a top-level
-  ``FastAPI`` assignment). ASGI discovery is verified on Streamlit 1.60.0,
-  1.67.0 and 1.69.0.
+    streamlit run api.py      # FastAPI parent: Swagger UI at /docs
+    python api.py
+    uvicorn api:api --port 8501
 
-``app.py`` is both the page script and a launcher, so all ``st.*`` / ``stx.*``
-calls live in :func:`main` and run only when a Streamlit script-run context
-exists. A bare ``python app.py`` has no such context and delegates to
-:func:`api.run`, avoiding bare-mode warnings and the "Runtime instance already
-exists" error from calling ``lifespan()`` a second time inside the running
-Streamlit script.
+``asgi_app.py`` carries the same Streamlit-parent topology as ``app.py`` when
+a separate wrapper is preferred.
+
+``streamlit run`` (1.60+; ASGI discovery verified on 1.60.0, 1.67.0 and
+1.69.0) imports this file in bare mode to discover
+``streamlit_app = st.App(...)``. When
+the runtime later executes the same file as the page script, a script-run
+context exists, so the ``main()`` branch renders the page and never builds
+``st.App`` a second time. All ``st.*`` / ``stx.*`` calls live in :func:`main`
+for that reason.
 """
 
 from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
 
 import streamlit as st
 from streamlit.runtime.scriptrunner import get_script_run_ctx
 
 import stx
+
+APP = Path(__file__).resolve()
 
 
 DEFAULTS: dict[str, object] = {
@@ -68,6 +81,20 @@ DEFAULTS: dict[str, object] = {
     "sc_flash": False,
     "sc_last_action": "—",
 }
+
+
+def _load_items() -> list[dict[str, Any]]:
+    """Rows served by ``GET /api/items`` and rendered in the showcase grid."""
+    teams = ("Core", "Data", "Design", "Ops")
+    return [
+        {
+            "name": f"Row {i + 1:02d}",
+            "team": teams[i % len(teams)],
+            "score": ((i * 37) % 100) + 1,
+            "active": i % 3 != 0,
+        }
+        for i in range(12)
+    ]
 
 
 def _bump(_value: bool = True) -> None:
@@ -467,10 +494,7 @@ def main() -> None:
     # Data
     # ---------------------------------------------------------------------------
     st.header("Data")
-    rows = [
-        {"name": f"Row {i + 1:02d}", "team": ["Core", "Data", "Design", "Ops"][i % 4], "score": ((i * 37) % 100) + 1, "active": i % 3 != 0}
-        for i in range(12)
-    ]
+    rows = _load_items()
     stx.data_grid(
         rows,
         [
@@ -554,11 +578,40 @@ def _has_script_run_context() -> bool:
 
 if _has_script_run_context():
     main()
-elif __name__ == "__main__":
-    # `python app.py`: hand off to the FastAPI wrapper (api.py), which mounts
-    # this file through stx.App. Never construct st.App/FastAPI here at
-    # import time: this file is re-executed as the page script inside the
-    # runtime, where a second lifespan() call would raise RuntimeError.
-    from api import run
+else:
+    try:
+        from fastapi import FastAPI
+    except ImportError:  # pragma: no cover - FastAPI is optional for this file
+        api = None
+    else:
+        api = FastAPI(title="stx showcase API (mounted in Streamlit)")
 
-    run()
+        @api.get("/api/health")
+        def api_health() -> dict[str, Any]:
+            return {"status": "ok", "rows": len(_load_items())}
+
+        @api.get("/api/items")
+        def api_items() -> dict[str, Any]:
+            return {"items": _load_items()}
+
+    streamlit_app = st.App(
+        APP,
+        routes=stx.standard_routes(),
+        middleware=stx.standard_middleware(),
+    )
+    if api is not None:
+        # Symmetric with api.mount("/", streamlit_app) in api.py. Streamlit
+        # keeps "/" and its internals; FastAPI serves its routes beside it.
+        streamlit_app.mount("/", api)
+
+    # Alias for `uvicorn app:app`; `streamlit run` ASGI discovery finds the
+    # preferred `streamlit_app` assignment directly.
+    app = streamlit_app
+
+    if __name__ == "__main__":
+        app.run(
+            config={
+                "server.port": int(os.environ.get("PORT", "8501")),
+                "server.address": "127.0.0.1",
+            }
+        )

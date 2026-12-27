@@ -4,8 +4,10 @@ Mounts the Streamlit page (``app.py``) at ``/`` behind FastAPI, adding
 ``/api/health``, ``/api/items``, Swagger UI (``/docs``), ``/healthz`` and
 ``stx.App``'s security headers + Safari < 18.4 browser-compat polyfill.
 
-The reverse topology lives in ``asgi_app.py``: upstream ``st.App`` owns ``/``
-and FastAPI is mounted at ``/api``, so Swagger UI is at ``/api/docs``.
+The reverse topology lives in ``asgi_app.py`` (and ``app.py``): upstream
+``st.App`` owns ``/`` and FastAPI is attached with
+``streamlit_app.mount("/", api)``, exposing the same public URLs
+(``/api/health``, ``/api/items``, Swagger UI at ``/docs``).
 
 Works in all deployment styles:
 
@@ -14,8 +16,8 @@ Works in all deployment styles:
   install ``requirements.txt``. ``streamlit run api.py`` detects the top-level
   FastAPI app and serves this ASGI app with uvicorn on its single port, so the
   Streamlit UI, ``/api/*``, ``/docs`` and ``/healthz`` are all available on
-  the public URL. (If Main file stays ``app.py``, ``streamlit run app.py``
-  only serves the plain Streamlit page and none of the FastAPI routes exist.)
+  the public URL. ``streamlit run app.py`` serves the same Streamlit-parent
+  full stack through its own ``streamlit_app.mount("/", api)`` call.
 * **Self-hosted (EC2, Docker, local):** run ``python api.py``, ``python
   app.py`` or ``uvicorn api:api --port 8501`` with ``requirements-api.txt``.
 
@@ -27,9 +29,9 @@ Then try::
     # open http://localhost:8501/ for the showcase page
     # open http://localhost:8501/docs for Swagger UI
 
-``app.py`` stays a plain Streamlit script when run with ``streamlit run
-app.py`` (UI only); ``python app.py`` delegates to :func:`run` here. This
-module wraps that script path in ``stx.App`` and mounts it on FastAPI.
+``app.py`` is both the Streamlit page script and the Streamlit-parent
+entrypoint; this module wraps that same script path in ``stx.App`` and
+mounts it on FastAPI with ``api.mount("/", streamlit_app)``.
 """
 
 from __future__ import annotations

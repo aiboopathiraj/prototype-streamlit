@@ -1,17 +1,19 @@
 # Core
-# Both ASGI topologies work under `streamlit run` on Streamlit 1.60+ via its
-# ASGI auto-discovery (verified on 1.60.0, 1.67.0 and 1.69.0):
-#   * asgi_app.py — Streamlit parent (upstream st.App) with FastAPI mounted at
-#     /api; Swagger UI at /api/docs. Set Community Cloud "Main file" to asgi_app.py.
-#   * api.py      — FastAPI parent with stx.App mounted at /; Swagger UI at /docs.
-#     Set Community Cloud "Main file" to api.py.
-# Both expose /healthz, security headers and the Safari < 18.4 polyfill.
-# Plain `streamlit run app.py` is UI-only (no FastAPI/Swagger). UI-only
-# Community Cloud fallback: set Main file to `app.py`; for Safari < 18.4
-# without the polyfill pin `streamlit>=1.60,<1.68` instead.
+# Streamlit 1.60+ `streamlit run` ASGI auto-discovery (verified on 1.60.0,
+# 1.67.0 and 1.69.0) serves any of these full stacks on the single port:
+#   * app.py      — dual-mode Streamlit page script + Streamlit-parent ASGI
+#     entrypoint (st.App + streamlit_app.mount("/", api)); Swagger UI /docs.
+#     Set Community Cloud "Main file" to app.py for the full stack.
+#   * asgi_app.py — Streamlit parent (same root mount); Swagger UI /docs.
+#   * api.py      — FastAPI parent with stx.App mounted at / via
+#     api.mount("/", streamlit_app); Swagger UI /docs.
+# All expose /, /api/health, /api/items, /docs, /openapi.json and /healthz,
+# security headers and the Safari < 18.4 polyfill. Without FastAPI, app.py
+# still serves the page and /healthz.
 # Self-hosted/EC2/Docker/local can use either wrapper (see requirements-api.txt).
+# 1.1.1 is an earlier PyPI release that predates `.mount()`; pin/exclude it.
 streamlit>=1.60,<1.70
-streamlit-stx[app]>=1.1.1
+streamlit-stx[app]>=1.1.0,!=1.1.1
 sentence-transformers==2.7.0
 faiss-cpu
 rank-bm25==0.2.2
