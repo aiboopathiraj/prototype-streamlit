@@ -1,12 +1,14 @@
-"""Multipage Agentic Log RCA Console (Streamlit + streamlit-stx) + FastAPI root mount.
+"""Multipage Agentic Log RCA Console (Streamlit + streamlit-stx) + FastAPI root app.
 
-Dual-mode Streamlit-parent entrypoint compatible with:
+Dual-mode entrypoint compatible with:
     streamlit run app.py        # Community Cloud / local ASGI discovery
     python app.py               # Self-contained uvicorn launcher
     uvicorn app:app --port 8501
 
-Enforces Authentication + Role-Based Authorization (RBAC) + live BYOK Gemini
-keys across an expandable sidebar and FastAPI mounted at ``/``.
+Uses FastAPI as the top-level ASGI router (`app = FastAPI(...)` with
+`app.mount("/", streamlit_app)`) so FastAPI exception handlers (`401`, `422`),
+OAuth2/X-Auth-Token auth, and request bodies execute natively without passing
+through `st.App.mount`, while `stx.App` serves all Streamlit UI routes.
 """
 
 from __future__ import annotations
@@ -91,27 +93,33 @@ if _has_script_run_context():
     main()
 else:
     try:
-        from api_docs import create_rag_api
+        from fastapi import FastAPI
+
+        from api_docs import configure_rag_api
     except ImportError:  # pragma: no cover
-        api = None
+        app = st.App(
+            APP,
+            routes=stx.standard_routes(),
+            middleware=stx.standard_middleware(),
+        )
+        streamlit_app = app
     else:
-        api = create_rag_api("Agentic Log RCA API (mounted in Streamlit)")
-
-    streamlit_app = st.App(
-        APP,
-        routes=stx.standard_routes(),
-        middleware=stx.standard_middleware(),
-    )
-    if api is not None:
-        streamlit_app.mount("/", api)
-
-    app = streamlit_app
+        streamlit_app = stx.App(APP)
+        # Keep literal FastAPI(...) assignment so Streamlit's AST ASGI discovery finds app:app
+        app = FastAPI(
+            title="Agentic Log RCA API",
+            docs_url=None,
+            redoc_url=None,
+            lifespan=streamlit_app.lifespan(),
+        )
+        configure_rag_api(app)
+        app.mount("/", streamlit_app)
 
     if __name__ == "__main__":
         cfg = get_settings()
-        app.run(
-            config={
-                "server.port": cfg.port,
-                "server.address": cfg.host,
-            }
-        )
+        if isinstance(app, st.App):
+            app.run(config={"server.port": cfg.port, "server.address": cfg.host})
+        else:
+            import uvicorn
+
+            uvicorn.run(app, host=cfg.host, port=cfg.port)

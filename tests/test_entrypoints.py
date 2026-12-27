@@ -173,9 +173,21 @@ def test_auth_gate_and_role_based_multipage_navigation(monkeypatch, tmp_path):
     for mod_name in ("ui_shared", "app", "asgi_app"):
         sys.modules.pop(mod_name, None)
         mod = importlib.import_module(mod_name)
-        if mod_name in ("app", "asgi_app"):
+        if mod_name == "app":
+            # app.py exposes FastAPI directly as `app` mounting `streamlit_app`
+            client = TestClient(mod.app)
+            assert client.get("/api/health").status_code == 200
+            assert client.get("/api/auth/me").status_code == 401
+            assert client.post("/api/auth/login", json={}).status_code == 422
+        elif mod_name == "asgi_app":
             assert mod.app is mod.streamlit_app
             assert hasattr(mod.streamlit_app, "_mounted_api")
+
+    from pathlib import Path
+    from streamlit.web.server.app_discovery import discover_asgi_app
+
+    assert discover_asgi_app(Path("app.py")).import_string == "app:app"
+    assert discover_asgi_app(Path("api.py")).import_string == "api:api"
 
     nav_calls = []
     ran_pages = []

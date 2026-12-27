@@ -109,6 +109,10 @@ _DOCS_TEMPLATE = """<!DOCTYPE html>
           req.headers["X-Auth-Token"] = rawToken;
           delete req.headers.Authorization;
           delete req.headers.authorization;
+        }} else if (isCloudProxy && /^Basic\\s+/i.test(auth)) {{
+          // Swagger OAuth2 sends empty Basic header on /api/auth/token which Cloud proxy rejects
+          delete req.headers.Authorization;
+          delete req.headers.authorization;
         }} else {{
           req.headers.Authorization = auth;
           delete req.headers.authorization;
@@ -560,9 +564,9 @@ def register_rag_routes(api: FastAPI) -> FastAPI:
     return api
 
 
-def create_api(title: str, **kwargs: Any) -> FastAPI:
-    """Create a FastAPI app with prefix-aware docs at `/docs` and `/redoc`."""
-    api = FastAPI(title=title, docs_url=None, redoc_url=None, **kwargs)
+def configure_api_docs(api: FastAPI, title: Optional[str] = None) -> FastAPI:
+    """Configure CORS and prefix-aware `/docs` and `/redoc` on a FastAPI instance."""
+    resolved_title = title or getattr(api, "title", "Agentic Log RCA API")
     settings = get_settings()
     origins = settings.cors_origins_list
     api.add_middleware(
@@ -572,7 +576,7 @@ def create_api(title: str, **kwargs: Any) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    safe_title = html.escape(title, quote=True)
+    safe_title = html.escape(resolved_title, quote=True)
 
     @api.get("/docs", include_in_schema=False)
     async def swagger_ui() -> HTMLResponse:
@@ -583,7 +587,7 @@ def create_api(title: str, **kwargs: Any) -> FastAPI:
     async def redoc() -> HTMLResponse:
         return get_redoc_html(
             openapi_url="openapi.json",
-            title=f"{title} - ReDoc",
+            title=f"{resolved_title} - ReDoc",
         )
 
     # --- TEMPORARY Cloud proxy diagnostics (removed by the follow-up fix commit) ---
@@ -610,6 +614,18 @@ def create_api(title: str, **kwargs: Any) -> FastAPI:
         return resp
 
     return api
+
+
+def configure_rag_api(api: FastAPI, title: Optional[str] = None) -> FastAPI:
+    """Attach docs, CORS, and all Auth/RBAC/BYOK/RAG routes to an existing FastAPI app."""
+    configure_api_docs(api, title=title)
+    return register_rag_routes(api)
+
+
+def create_api(title: str, **kwargs: Any) -> FastAPI:
+    """Create a FastAPI app with prefix-aware docs at `/docs` and `/redoc`."""
+    api = FastAPI(title=title, docs_url=None, redoc_url=None, **kwargs)
+    return configure_api_docs(api, title=title)
 
 
 def create_rag_api(title: str = "Agentic Log RCA API", **kwargs: Any) -> FastAPI:

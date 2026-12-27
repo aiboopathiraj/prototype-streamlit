@@ -22,11 +22,19 @@ APP = _ROOT / "app.py"
 streamlit_app = stx.App(APP)
 
 try:
-    from api_docs import create_rag_api
+    from fastapi import FastAPI
+
+    from api_docs import configure_rag_api
 except ImportError:  # pragma: no cover
     api = None
 else:
-    api = create_rag_api("Agentic Log RCA API", lifespan=streamlit_app.lifespan())
+    api = FastAPI(
+        title="Agentic Log RCA API",
+        docs_url=None,
+        redoc_url=None,
+        lifespan=streamlit_app.lifespan(),
+    )
+    configure_rag_api(api)
     api.mount("/", streamlit_app)
 
 
